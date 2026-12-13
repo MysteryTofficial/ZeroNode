@@ -26225,33 +26225,41 @@ def run_selftest(args: argparse.Namespace) -> int:
         shutil.rmtree(seed_root, ignore_errors=True)
 
     # Big files (50 GB): accepted when the disk has room (clear error when not); bookkeeping stays small.
+    # (The "room" case uses a small file with the big-file thresholds lowered: Windows reserves the whole size of a
+    # .part file at once — not sparse like Linux — and a CI machine has no 50 GB to spare.)
     big_dir = Path(tempfile.mkdtemp(prefix="zeronode-bigdl-"))
     real_usage = shutil.disk_usage
+    saved_limits = (PIECE_ORDER_LIST_MAX, HASH_RAM_MAX)
     try:
         big_session = _FakeSession()
         big_tm = TransferManager(generate_identity(), PeerRegistry(), big_session, ContentStore(), lambda *_: None,
                                  downloads_dir=big_dir)
         fifty = 50 * 1024 ** 3
-        offer = {"type": "content_offer", "content_id": "ef" * 32, "name": "huge.iso", "size": fifty,
-                 "chunk_size": CHUNK_SIZE, "chunk_count": _chunk_count_for(fifty, CHUNK_SIZE)}
+        huge = {"type": "content_offer", "content_id": "ef" * 32, "name": "huge.iso", "size": fifty,
+                "chunk_size": CHUNK_SIZE, "chunk_count": _chunk_count_for(fifty, CHUNK_SIZE)}
         shutil.disk_usage = lambda _p: type("U", (), {"free": 10 * 1024 ** 3})()  # type: ignore[assignment]
         small_disk = big_tm.fetch(fake_peer, "ef" * 32)
-        big_tm._on_content_offer(fake_peer, offer)
-        shutil.disk_usage = lambda _p: type("U", (), {"free": 200 * 1024 ** 3})()  # type: ignore[assignment]
-        roomy = big_tm.fetch(fake_peer, "ef" * 32)
+        big_tm._on_content_offer(fake_peer, huge)
+        shutil.disk_usage = real_usage
+        globals()["PIECE_ORDER_LIST_MAX"], globals()["HASH_RAM_MAX"] = 64, 1024  # take the big-file code paths
+        size = CHUNK_SIZE * 3000
+        offer = {"type": "content_offer", "content_id": "fa" * 32, "name": "big.iso", "size": size,
+                 "chunk_size": CHUNK_SIZE, "chunk_count": _chunk_count_for(size, CHUNK_SIZE)}
+        roomy = big_tm.fetch(fake_peer, "fa" * 32)
         big_tm._on_content_offer(fake_peer, offer)
         big_state = big_tm._downloads.get(roomy.transfer_id, {})
         order = big_state.get("order")
         requests = [m["index"] for m in big_session.sent if m.get("type") == "chunk_request"]
         check("50 GB download: accepted when there's room (refused with a clear message when the disk is too small); "
               "piece order and hashes take almost no memory",
-              small_disk.state == "failed" and "disk space" in small_disk.detail
+              small_disk.state == "failed" and "disk space" in small_disk.detail and fifty <= MAX_CONTENT_BYTES
               and roomy.state == "active" and isinstance(order, PieceOrder) and len(order) == offer["chunk_count"]
               and len(set(order[i] for i in range(0, offer["chunk_count"], 997))) == len(range(0, offer["chunk_count"], 997))
               and isinstance(big_state.get("leaves"), PackedLeaves) and len(set(requests)) == len(requests) > 0,
               f"{small_disk.state}: {small_disk.detail} · {roomy.state}: {roomy.detail}")
         big_tm._fail(roomy, "test over")
     finally:
+        globals()["PIECE_ORDER_LIST_MAX"], globals()["HASH_RAM_MAX"] = saved_limits
         shutil.disk_usage = real_usage  # type: ignore[assignment]
         shutil.rmtree(big_dir, ignore_errors=True)
 
