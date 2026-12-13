@@ -1313,7 +1313,7 @@ class GroupLog:
         try:
             if not self.log_path.exists():
                 return
-            for line in self.log_path.read_text().splitlines():
+            for line in self.log_path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
                     continue
@@ -15824,7 +15824,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if not path:
             path = default
         try:
-            Path(path).write_text(json.dumps(backup, indent=2))
+            Path(path).write_text(json.dumps(backup, indent=2), encoding="utf-8")
             try:
                 os.chmod(path, 0o600)
             except OSError:
@@ -15902,7 +15902,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if not path:
             return
         try:
-            backup = json.loads(Path(path).read_text())
+            backup = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             self.log("err", f"Could not read backup: {exc}")
             return
@@ -24665,9 +24665,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
     # Real things to aim at, so messages get past the "unknown id" checks into the deeper code.
     work = Path(tempfile.mkdtemp(prefix="zn-fuzz-"))
     (work / "site").mkdir()
-    (work / "site" / "index.html").write_text("<h1>fuzz</h1>")
+    (work / "site" / "index.html").write_text("<h1>fuzz</h1>", encoding="utf-8")
     (work / "shared").mkdir()
-    (work / "shared" / "a.txt").write_text("a")
+    (work / "shared" / "a.txt").write_text("a", encoding="utf-8")
     real_slug = node.sites.create("Fuzz site", work / "site")["slug"]
     node._publish_site(real_slug, rehash=True)
     real_fid = secrets.token_hex(8)
@@ -24797,7 +24797,7 @@ class _LiveNode:
         cmd = [sys.executable] + ([] if FROZEN else [str(Path(__file__).resolve())])
         cmd += ["--headless-node", "--port", "0"] + (["--live-tor"] if self.tor else [])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     text=True, env=env, bufsize=1)
+                                     text=True, encoding="utf-8", errors="replace", env=env, bufsize=1)
         deadline = time.monotonic() + (300 if self.tor else 30)
         while time.monotonic() < deadline:
             info = self.call("info")
@@ -25006,7 +25006,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("seeding stats: A sees how much of notes.png it uploaded", bool(wait(
             lambda: (A.call("seed_stats").get(shared["content_id"]) or [0])[0] > 0, 10)))
         later_file = root / "not-shared-yet.txt"
-        later_file.write_text("C asked for this before anyone shared it " * 40)
+        later_file.write_text("C asked for this before anyone shared it " * 40, encoding="utf-8")
         later_id = hash_file_tree(later_file)[0][-1][0].hex()
         C.call("fetch", content_id=later_id)
         time.sleep(1.0 * slow)
@@ -25095,7 +25095,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         B.call("group_leave", group_id=same_name)
         gsite_dir = root / "group-site"
         gsite_dir.mkdir()
-        (gsite_dir / "index.html").write_text("<!doctype html><h1>members only page</h1>")
+        (gsite_dir / "index.html").write_text("<!doctype html><h1>members only page</h1>", encoding="utf-8")
         gslug = A.call("site_create", name="Group Site", path=str(gsite_dir), visibility="group", group_id=gid)
         step("group website: B (a member) sees it listed and opens it", bool(wait(
             lambda: any(s["slug"] == gslug and s.get("group") == gid for s in B.call("remote_sites").get(A.node_id, [])), 20))
@@ -25120,8 +25120,8 @@ def run_live_test(args: argparse.Namespace) -> int:
         site_dir = root / "site-src"
         (site_dir / "img").mkdir(parents=True)
         (site_dir / "index.html").write_text('<!doctype html><title>Live</title><h1>hello from a ZeroNode site</h1>'
-                                             '<a href="about.html">about</a><img src="/img/logo.png">')
-        (site_dir / "about.html").write_text("<!doctype html><p>about this site</p>")
+                                             '<a href="about.html">about</a><img src="/img/logo.png">', encoding="utf-8")
+        (site_dir / "about.html").write_text("<!doctype html><p>about this site</p>", encoding="utf-8")
         (site_dir / "img" / "logo.png").write_bytes(render_icon_png(64))
         big = secrets.token_bytes(SITE_CHUNK * SITE_WINDOW + 12345)  # needs several windows of chunks
         (site_dir / "big.bin").write_bytes(big)
@@ -25162,8 +25162,8 @@ def run_live_test(args: argparse.Namespace) -> int:
         # 6b2. A JavaScript app site: runs in a browser via B's local, no-network server (content from A over ZeroNode).
         app_dir = root / "app-site"
         (app_dir / "js").mkdir(parents=True)
-        (app_dir / "index.html").write_text('<!doctype html><h1>circuit app</h1><script src="js/app.js"></script>')
-        (app_dir / "js" / "app.js").write_text("document.body.dataset.ready = 'yes';")
+        (app_dir / "index.html").write_text('<!doctype html><h1>circuit app</h1><script src="js/app.js"></script>', encoding="utf-8")
+        (app_dir / "js" / "app.js").write_text("document.body.dataset.ready = 'yes';", encoding="utf-8")
         aslug = A.call("site_create", name="App Site", path=str(app_dir), visibility="everyone")
         app_url = B.call("site_app_url", url=f"zn://site/{A.node_id}/{aslug}/") or ""
 
@@ -25208,7 +25208,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         # 6d2. A whole folder shared publicly as one item; C downloads all of it.
         album = root / "album"
         (album / "day2").mkdir(parents=True)
-        (album / "day1.txt").write_text("first day")
+        (album / "day1.txt").write_text("first day", encoding="utf-8")
         (album / "day2" / "photo.png").write_bytes(render_icon_png(40))
         listing = A.call("collection_share", path=str(album), name="Holiday album")
         C.call("fetch", content_id=listing)
@@ -25221,7 +25221,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         # 6e. Shared folder A ↔ B: new files both ways, edits, deletions (to the trash).
         fa, fb = root / "folder-A", root / "folder-B"
         fa.mkdir()
-        (fa / "notes.txt").write_text("version 1")
+        (fa / "notes.txt").write_text("version 1", encoding="utf-8")
         (fa / "sub").mkdir()
         (fa / "sub" / "photo.bin").write_bytes(secrets.token_bytes(SITE_CHUNK * SITE_WINDOW + 999))
         fid = A.call("folder_share", friend=B.node_id, path=str(fa))
@@ -25233,10 +25233,10 @@ def run_live_test(args: argparse.Namespace) -> int:
 
         step("shared folder: B accepts and gets A's files (incl. subfolders, bigger files)", bool(invited) and bool(
             wait(lambda: same(fa / "notes.txt", fb / "notes.txt") and same(fa / "sub" / "photo.bin", fb / "sub" / "photo.bin"), 60)))
-        (fb / "from-b.txt").write_text("hello from B")
+        (fb / "from-b.txt").write_text("hello from B", encoding="utf-8")
         step("shared folder: a new file on B appears on A", bool(wait(lambda: same(fb / "from-b.txt", fa / "from-b.txt"), 60)))
-        (fa / "notes.txt").write_text("version 2, edited on A")
-        step("shared folder: an edit on A reaches B", bool(wait(lambda: (fb / "notes.txt").read_text() == "version 2, edited on A", 60)))
+        (fa / "notes.txt").write_text("version 2, edited on A", encoding="utf-8")
+        step("shared folder: an edit on A reaches B", bool(wait(lambda: (fb / "notes.txt").read_text(encoding="utf-8") == "version 2, edited on A", 60)))
         (fa / "from-b.txt").unlink()
         step("shared folder: deleting on A moves B's copy to the trash",
              bool(wait(lambda: not (fb / "from-b.txt").exists(), 60)))
@@ -25447,7 +25447,7 @@ def run_live_test(args: argparse.Namespace) -> int:
 
         # 6z. Shared-file lists update live: a file someone stops sharing disappears for others (no restart needed).
         temp_file = root / "for-a-moment.txt"
-        temp_file.write_text("shared for a moment " * 50)
+        temp_file.write_text("shared for a moment " * 50, encoding="utf-8")
         temp = A.call("share", path=str(temp_file))
         step("file lists: C sees a file A just shared", bool(wait(
             lambda: any(r["content_id"] == temp["content_id"] for r in C.call("index")), 20)))
@@ -25587,7 +25587,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         #     copies upgrade to new versions. (A is connected to B; C is connected to B only.)
         off_dir = root / "offline-site"
         off_dir.mkdir()
-        (off_dir / "index.html").write_text("<!doctype html><h1>offline site v1</h1>")
+        (off_dir / "index.html").write_text("<!doctype html><h1>offline site v1</h1>", encoding="utf-8")
         (off_dir / "pic.png").write_bytes(render_icon_png(48))
         oslug = A.call("site_create", name="Always On", path=str(off_dir), visibility="everyone")
         opened = B.call("site_fetch", url=f"zn://site/{A.node_id}/{oslug}/")
@@ -25595,7 +25595,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("site copies: B visits A's site and keeps a verified copy", opened.get("status") == 200 and kept == 1,
              f"status={opened.get('status')} copy=v{kept}")
         followed = B.call("site_follow", host=A.node_id, slug=oslug, name="Always On")
-        (off_dir / "index.html").write_text("<!doctype html><h1>offline site v2</h1>")
+        (off_dir / "index.html").write_text("<!doctype html><h1>offline site v2</h1>", encoding="utf-8")
         new_version = A.call("site_update", slug=oslug, path=str(off_dir))
         step("follow a site: B follows A's site and is told when version 2 comes out", followed is True and bool(wait(
             lambda: any("'Always On' has a new version" in e[2] for e in B.call("log")), 30)))
@@ -26750,7 +26750,7 @@ def run_selftest(args: argparse.Namespace) -> int:
         first = store_b._share_file(big_root / "a" / "photo.jpg")
         second = store_b._share_file(big_root / "b" / "photo.jpg")
         plain = big_root / "plain.txt"
-        plain.write_text("nothing to clean")
+        plain.write_text("nothing to clean", encoding="utf-8")
         in_place = store_b._share_file(plain)
         globals()["SCRUB_IN_MEMORY_MAX"] = 100
         huge = store_b._share_file(sample)
@@ -28064,7 +28064,7 @@ def run_selftest(args: argparse.Namespace) -> int:
         have_before = resumable[0]["have"] if resumable else 0
         # Damage one chunk that is already on disk: the verified hash list must catch it.
         part_file = Path(rec2.path)
-        state_meta = json.loads(part_file.with_name(part_file.name + ".state").read_text())
+        state_meta = json.loads(part_file.with_name(part_file.name + ".state").read_text(encoding="utf-8"))
         have_bits = base64.b64decode(state_meta["have"])
         damaged = next(i for i in range(len(have_bits) * 8) if have_bits[i // 8] & (1 << (i % 8)))
         with part_file.open("r+b") as handle:
@@ -28266,7 +28266,7 @@ def run_selftest(args: argparse.Namespace) -> int:
         forged_ok = True
     check(
         "forged Tor bundle rejected; existing bundle untouched",
-        forged_ok and not swapped and (target_bundle / "marker").read_text() == "old",
+        forged_ok and not swapped and (target_bundle / "marker").read_text(encoding="utf-8") == "old",
     ) if tor_bundle_platform() else check("forged Tor bundle rejected; existing bundle untouched", True, "platform without bundles (skipped)")
     shutil.rmtree(forged_dir, ignore_errors=True)
 
@@ -28278,8 +28278,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         (legacy_home / "downloads").mkdir()
         (legacy_home / "identity_ed25519.pem").write_bytes(b"old-ed")
         (legacy_home / "identity_x25519.pem").write_bytes(b"old-x")
-        (legacy_home / "onion_key").write_text("ED25519-V3:old")
-        (legacy_home / "groups" / "g.meta.json").write_text("{}")
+        (legacy_home / "onion_key").write_text("ED25519-V3:old", encoding="utf-8")
+        (legacy_home / "groups" / "g.meta.json").write_text("{}", encoding="utf-8")
         (legacy_home / "downloads" / "file.bin").write_bytes(b"keep")
         first_notes = migrate_profile(legacy_home)
         second_notes = migrate_profile(legacy_home)
@@ -28321,7 +28321,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             module_globals["ZERONODE_HOME"] = repair_home
             try:
                 first_id = load_or_create_identity()
-                (repair_home / "identity_x25519.pem").write_text("not a key")
+                (repair_home / "identity_x25519.pem").write_text("not a key", encoding="utf-8")
                 repaired = load_or_create_identity()
                 broken_kept = any(repair_home.glob("identity_x25519.pem.broken-*"))
                 check(
@@ -28391,7 +28391,7 @@ def run_selftest(args: argparse.Namespace) -> int:
         reloaded = KnownPeers(kp_dir / KNOWN_PEERS_FILE).get(peer_id)
         mode = (kp_dir / KNOWN_PEERS_FILE).stat().st_mode & 0o777
         forgot = store.forget(peer_id) and KnownPeers(kp_dir / KNOWN_PEERS_FILE).get(peer_id) is None
-        (kp_dir / "garbage.json").write_text("{not json")
+        (kp_dir / "garbage.json").write_text("{not json", encoding="utf-8")
         check(
             "saved peers survive a restart (onion only, 0600, forget works, junk file tolerated)",
             saved and rejected and reloaded is not None and reloaded["onion"] == onion_a and reloaded["port"] == 9944
@@ -28863,10 +28863,10 @@ def run_selftest(args: argparse.Namespace) -> int:
     try:
         src_dir = site_root / "src"
         (src_dir / ".git").mkdir(parents=True)
-        (src_dir / ".git" / "config").write_text("secret")
+        (src_dir / ".git" / "config").write_text("secret", encoding="utf-8")
         (src_dir / "docs").mkdir()
-        (src_dir / "docs" / "index.html").write_text("<p>docs</p>")
-        (src_dir / "index.html").write_text("<!doctype html><title>Hi</title><h1>Hello ZeroNode</h1>")
+        (src_dir / "docs" / "index.html").write_text("<p>docs</p>", encoding="utf-8")
+        (src_dir / "index.html").write_text("<!doctype html><title>Hi</title><h1>Hello ZeroNode</h1>", encoding="utf-8")
         (src_dir / "photo.png").write_bytes(_png_with_text_chunk(b"Author", b"Secret Person"))
         big_site_file = secrets.token_bytes(SITE_CHUNK * SITE_WINDOW * 2 + 777)
         (src_dir / "big.bin").write_bytes(big_site_file)
@@ -28875,7 +28875,7 @@ def run_selftest(args: argparse.Namespace) -> int:
         legacy = site_root / "home" / SITES_DIR / "old-site-aaaaaa"
         (legacy / "www").mkdir(parents=True)
         (legacy / "site.json").write_text(json.dumps({"slug": "old-site-aaaaaa", "name": "Old", "onion": "x" * 56 + ".onion",
-                                                      "onion_key": "ED25519-V3:secret", "enabled": True}))
+                                                      "onion_key": "ED25519-V3:secret", "enabled": True}), encoding="utf-8")
         sm = SiteManager(site_root / "home")
         old_meta = sm.get("old-site-aaaaaa") or {}
         site = sm.create("My Site", src_dir)
@@ -29010,7 +29010,7 @@ def run_selftest(args: argparse.Namespace) -> int:
                                     (await get(D, A, pub["slug"]))[0])
 
             # The owner comes back and publishes version 2: copies upgrade themselves (changed files only).
-            (src_dir / "index.html").write_text("<!doctype html><title>Hi</title><h1>Version two</h1>")
+            (src_dir / "index.html").write_text("<!doctype html><title>Hi</title><h1>Version two</h1>", encoding="utf-8")
             A.sites.refresh(pub["slug"], src_dir)
             link((A, B), (A, C), (A, G))
             A._publish_site(pub["slug"], rehash=True)
@@ -29317,11 +29317,11 @@ def run_selftest(args: argparse.Namespace) -> int:
         src, inst = rel_root / "src", rel_root / "installed"
         (src / "zeronode_parts").mkdir(parents=True)
         (inst / "zeronode_parts").mkdir(parents=True)
-        (src / "zeronode.py").write_text('__version__ = "99.0.0"\nprint("new")\n')
-        (src / "zeronode_parts" / "qr.py").write_text("X = 2\n")
-        (src / "LICENSE").write_text("GPL")
-        (inst / "zeronode.py").write_text('__version__ = "1.0.0"\n')
-        (inst / "zeronode_parts" / "qr.py").write_text("X = 1\n")
+        (src / "zeronode.py").write_text('__version__ = "99.0.0"\nprint("new")\n', encoding="utf-8")
+        (src / "zeronode_parts" / "qr.py").write_text("X = 2\n", encoding="utf-8")
+        (src / "LICENSE").write_text("GPL", encoding="utf-8")
+        (inst / "zeronode.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+        (inst / "zeronode_parts" / "qr.py").write_text("X = 1\n", encoding="utf-8")
         package = make_source_release(src, rel_root / "out" / RELEASE_ASSET_NAME).read_bytes()
         same = make_source_release(src, rel_root / "out2" / RELEASE_ASSET_NAME).read_bytes() == package
         rel_key = Ed25519PrivateKey.generate()
@@ -29332,8 +29332,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         tampered[-30] ^= 1
         bad_sig = verify_release(bytes(tampered), "99.0.0", signature, rel_pub)
         backup = install_source_release(package, inst / "zeronode.py", "99.0.0")
-        updated = ((inst / "zeronode_parts" / "qr.py").read_text() == "X = 2\n"
-                   and "99.0.0" in (inst / "zeronode.py").read_text() and (backup / "zeronode_parts" / "qr.py").read_text() == "X = 1\n")
+        updated = ((inst / "zeronode_parts" / "qr.py").read_text(encoding="utf-8") == "X = 2\n"
+                   and "99.0.0" in (inst / "zeronode.py").read_text(encoding="utf-8") and (backup / "zeronode_parts" / "qr.py").read_text(encoding="utf-8") == "X = 1\n")
         evil = io.BytesIO()
         with zipfile.ZipFile(evil, "w") as archive:
             archive.writestr("zeronode.py", '__version__ = "99.0.1"\n')
@@ -29356,7 +29356,7 @@ def run_selftest(args: argparse.Namespace) -> int:
     try:
         fake_bundle = pkg_root / "tor-bundle"
         (fake_bundle / "docs").mkdir(parents=True)
-        (fake_bundle / "docs" / "tor.txt").write_text("Tor license")
+        (fake_bundle / "docs" / "tor.txt").write_text("Tor license", encoding="utf-8")
         globals()["locate_tor_bundle"] = lambda *_a, **_k: fake_bundle
         made = make_package(pkg_root / "ZeroNode.zip", lambda _m: None)
         names = set(zipfile.ZipFile(made).namelist())
@@ -29410,8 +29410,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         (vault_root / "groups").mkdir()
         (vault_root / "dms").mkdir()
         FriendsManager._write_private(vault_root / "friends.json", json.dumps({"profile_name": "Secret Sam"}))
-        (vault_root / "dms" / ("a" * 64 + ".jsonl")).write_text('{"text":"private words"}\n')
-        (vault_root / "groups" / "g.log").write_text('{"post_id":"p1","text":"group secret"}\n')
+        (vault_root / "dms" / ("a" * 64 + ".jsonl")).write_text('{"text":"private words"}\n', encoding="utf-8")
+        (vault_root / "groups" / "g.log").write_text('{"post_id":"p1","text":"group secret"}\n', encoding="utf-8")
         ident_key = Ed25519PrivateKey.generate()
         (vault_root / "identity_ed25519.pem").write_bytes(ident_key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -29428,7 +29428,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             locked = True
         wrong = vault_unlock(vault_root, "wrong password!!")
         right = vault_unlock(vault_root, "correct horse battery")
-        lines = [vault_unline(line) for line in (vault_root / "groups" / "g.log").read_text().splitlines()]
+        lines = [vault_unline(line) for line in (vault_root / "groups" / "g.log").read_text(encoding="utf-8").splitlines()]
         pem_ok = serialization.load_pem_private_key(read_private_bytes(vault_root / "identity_ed25519.pem"), None)
         check(
             "password vault: keys, chats, friends and group logs are encrypted on disk; wrong password refused; "
@@ -29439,9 +29439,9 @@ def run_selftest(args: argparse.Namespace) -> int:
             and any("appended secret" in line for line in lines) and isinstance(pem_ok, Ed25519PrivateKey),
             f"leaks={leaks} converted={converted}",
         )
-        slots_before = len(json.loads((vault_root / VAULT_FILE).read_text())["slots"])
+        slots_before = len(json.loads((vault_root / VAULT_FILE).read_text(encoding="utf-8"))["slots"])
         decoy_dir = vault_set_decoy(vault_root, "correct horse battery", "nothing to see", decoy_parent=vault_root / "ids")
-        meta_after = json.loads((vault_root / VAULT_FILE).read_text())
+        meta_after = json.loads((vault_root / VAULT_FILE).read_text(encoding="utf-8"))
         vault_enable(vault_root, "correct horse battery 2")  # change the password: the decoy stays
         check(
             "decoy password: opens its own encrypted profile; the real password still opens yours; the vault always "
@@ -29454,10 +29454,10 @@ def run_selftest(args: argparse.Namespace) -> int:
         vault_disable(vault_root)
         check("password vault: removing the password stores everything readable again",
               b"Secret Sam" in (vault_root / "friends.json").read_bytes() and not vault_enabled(vault_root)
-              and "group secret" in (vault_root / "groups" / "g.log").read_text())
+              and "group secret" in (vault_root / "groups" / "g.log").read_text(encoding="utf-8"))
         stranger_dir = vault_root / "not-a-profile"
         stranger_dir.mkdir()
-        (stranger_dir / "keep.txt").write_text("x")
+        (stranger_dir / "keep.txt").write_text("x", encoding="utf-8")
         try:
             panic_wipe(stranger_dir)
             refused = False
@@ -29516,8 +29516,8 @@ def run_selftest(args: argparse.Namespace) -> int:
     folder_root = Path(tempfile.mkdtemp(prefix="zn-folder-"))
     try:
         (folder_root / "a").mkdir()
-        (folder_root / "a" / "x.txt").write_text("x")
-        (folder_root / ".hidden").write_text("h")
+        (folder_root / "a" / "x.txt").write_text("x", encoding="utf-8")
+        (folder_root / ".hidden").write_text("h", encoding="utf-8")
         with contextlib.suppress(OSError, NotImplementedError):
             (folder_root / "link").symlink_to("/etc")
         scanned = scan_folder(folder_root, {})
@@ -29653,9 +29653,9 @@ def run_selftest(args: argparse.Namespace) -> int:
         (src_home / "groups").mkdir()
         (src_home / "sites" / "s1" / "www").mkdir(parents=True)
         FriendsManager._write_private(src_home / "friends.json", json.dumps({"profile_name": "Backed Up"}))
-        (src_home / "dms" / ("a" * 64 + ".jsonl")).write_text('{"text":"a private chat"}\n')
-        (src_home / "groups" / "g.log").write_text('{"post_id":"p","text":"group words"}\n')
-        (src_home / "sites" / "s1" / "www" / "index.html").write_text("<h1>site</h1>")
+        (src_home / "dms" / ("a" * 64 + ".jsonl")).write_text('{"text":"a private chat"}\n', encoding="utf-8")
+        (src_home / "groups" / "g.log").write_text('{"post_id":"p","text":"group words"}\n', encoding="utf-8")
+        (src_home / "sites" / "s1" / "www" / "index.html").write_text("<h1>site</h1>", encoding="utf-8")
         blob = make_full_backup(src_home, "backup password")
         wrong_pw = False
         try:
@@ -29666,9 +29666,9 @@ def run_selftest(args: argparse.Namespace) -> int:
         rh = backup_root / "restored"
         check("full backup: everything in one encrypted file (nothing readable inside); restores into a new folder",
               b"a private chat" not in blob and b"Backed Up" not in blob and wrong_pw and restored == 4
-              and json.loads((rh / "friends.json").read_text())["profile_name"] == "Backed Up"
-              and "group words" in (rh / "groups" / "g.log").read_text()
-              and (rh / "sites" / "s1" / "www" / "index.html").read_text() == "<h1>site</h1>")
+              and json.loads((rh / "friends.json").read_text(encoding="utf-8"))["profile_name"] == "Backed Up"
+              and "group words" in (rh / "groups" / "g.log").read_text(encoding="utf-8")
+              and (rh / "sites" / "s1" / "www" / "index.html").read_text(encoding="utf-8") == "<h1>site</h1>")
     finally:
         _VAULT["key"] = None
         shutil.rmtree(backup_root, ignore_errors=True)
@@ -29715,9 +29715,9 @@ def run_selftest(args: argparse.Namespace) -> int:
     try:
         no_instance = signal_running_instance(inst_root)
         server = InstanceServer(inst_root, lambda: shown.append(True))
-        forged = dict(json.loads((inst_root / INSTANCE_FILE).read_text()), token="0" * 32)
+        forged = dict(json.loads((inst_root / INSTANCE_FILE).read_text(encoding="utf-8")), token="0" * 32)
         (inst_root / "forged").mkdir()
-        (inst_root / "forged" / INSTANCE_FILE).write_text(json.dumps(forged))
+        (inst_root / "forged" / INSTANCE_FILE).write_text(json.dumps(forged), encoding="utf-8")
         wrong_token = signal_running_instance(inst_root / "forged")
         second_start = signal_running_instance(inst_root)
         server.close()
@@ -30258,7 +30258,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             # Websites: create one from a folder and open its page; plus Home and Chats.
             site_src = smoke_home / "site-src"
             site_src.mkdir()
-            (site_src / "index.html").write_text("<h1>smoke</h1>")
+            (site_src / "index.html").write_text("<h1>smoke</h1>", encoding="utf-8")
             site = app.sites.create("Smoke Site", site_src)
             app._refresh_friend_tree()
             own_site = site_url(app.node_id, site["slug"])
@@ -30356,8 +30356,19 @@ def _log_to_file_if_no_console() -> Optional[Path]:
     return path
 
 
+def _utf8_output() -> None:
+    """Print emoji and symbols everywhere: Windows writes piped/redirected output in its old code page (cp1252),
+    which can't encode them and crashed on the first one. UTF-8 always; anything unprintable becomes '?'."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    with contextlib.suppress(AttributeError, ValueError, OSError):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     _log_to_file_if_no_console()
+    _utf8_output()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_arg_parser().parse_args(raw_argv)
     if args.allow_clearnet:

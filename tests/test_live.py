@@ -15,7 +15,7 @@ def test_live_end_to_end(tmp_path):
            "PYTHONUNBUFFERED": "1"}
     result = subprocess.run(
         [sys.executable, str(ROOT / "zeronode.py"), "--live-test"],
-        capture_output=True, text=True, timeout=900, env=env,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, env=env,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output[-6000:]

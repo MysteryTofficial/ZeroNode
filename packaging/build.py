@@ -282,11 +282,11 @@ def build_windows_on_linux(zn, args: argparse.Namespace) -> Path:
     requirements = [ROOT / "requirements.txt", ROOT / "packaging" / "requirements-build.txt"]
     stamp = BUILD / "wine" / ".zeronode-requirements"
     wanted = hashlib.sha256(b"".join(r.read_bytes() for r in requirements)).hexdigest()
-    if not stamp.is_file() or stamp.read_text() != wanted:
+    if not stamp.is_file() or stamp.read_text(encoding="utf-8") != wanted:
         log("Installing the build requirements into the Windows Python …")
         run(python + ["-m", "pip", "install", "--disable-pip-version-check", "--no-warn-script-location", "-q",
                       *[arg for r in requirements for arg in ("-r", _winpath(r))]], env=env)
-        stamp.write_text(wanted)
+        stamp.write_text(wanted, encoding="utf-8")
     cmd = python + [_winpath(ROOT / "packaging" / "build.py"), "--allow-system-python"]  # private, clean Python
     if args.with_tor:
         # Download + verify the Windows Tor bundle natively (faster and more reliable than under Wine).

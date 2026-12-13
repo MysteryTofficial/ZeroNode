@@ -16,7 +16,7 @@ def test_builtin_selftest(tmp_path: Path) -> None:
         [sys.executable, str(ROOT / "zeronode.py"), "--selftest", "--skip-network"],
         env=env,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         timeout=1200,
     )
     output = result.stdout + result.stderr
