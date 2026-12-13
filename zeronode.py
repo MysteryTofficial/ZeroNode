@@ -25687,6 +25687,7 @@ async def _selftest_udp_handshake() -> tuple[bool, str]:
     transport_b, _ = await loop.create_datagram_endpoint(lambda: proto_b, local_addr=("127.0.0.1", 0))
     addr_a = transport_a.get_extra_info("sockname")[:2]
     addr_b = transport_b.get_extra_info("sockname")[:2]
+    _big_udp_buffers(transport_a, transport_b)
 
     manager_a = PeerSessionManager(
         identity_a, registry_a, lambda a, p: transport_a.sendto(p, a), lambda *_: None, local_port=addr_a[1]
@@ -25731,6 +25732,16 @@ async def _selftest_udp_handshake() -> tuple[bool, str]:
         transport_b.close()
 
 
+def _big_udp_buffers(*transports: Any) -> None:
+    """Self-test helper: macOS refuses UDP datagrams bigger than the socket's send buffer (~9 KB by default) — a
+    hex-encoded chunk is ~16 KB, so nearly every chunk was dropped there. (ZeroNode itself uses Tor streams, not UDP.)"""
+    for transport in transports:
+        sock = transport.get_extra_info("socket")
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            with contextlib.suppress(OSError, AttributeError):
+                sock.setsockopt(socket.SOL_SOCKET, option, 1 << 20)
+
+
 async def _selftest_udp_transfer() -> tuple[bool, str]:
     """End-to-end: handshake two loopback nodes, then fetch + verify a file."""
     loop = asyncio.get_running_loop()
@@ -25751,6 +25762,7 @@ async def _selftest_udp_transfer() -> tuple[bool, str]:
     transport_b, _ = await loop.create_datagram_endpoint(lambda: proto_b, local_addr=("127.0.0.1", 0))
     addr_a = transport_a.get_extra_info("sockname")[:2]
     addr_b = transport_b.get_extra_info("sockname")[:2]
+    _big_udp_buffers(transport_a, transport_b)
 
     manager_a = PeerSessionManager(
         identity_a, registry_a, lambda a, p: transport_a.sendto(p, a), lambda *_: None, local_port=addr_a[1]
@@ -25807,7 +25819,7 @@ async def _selftest_udp_transfer() -> tuple[bool, str]:
             return False, "swarm discovery did not learn the holder"
 
         record = xfer_a.fetch(peer_b, shared.content_id, shared.name)
-        for _ in range(500):
+        for _ in range(1500):  # up to 30 s (slow CI machines)
             if record.state != "active":
                 break
             xfer_a.tick()
@@ -26348,7 +26360,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             transfer_runtime = AsyncRuntime()
             transfer_runtime.start()
             try:
-                ok, detail = transfer_runtime.submit(_selftest_udp_transfer()).result(timeout=25)
+                ok, detail = transfer_runtime.submit(_selftest_udp_transfer()).result(timeout=60)
                 check("live UDP transfer", bool(ok), detail)
             finally:
                 transfer_runtime.stop()
