@@ -1,0 +1,53 @@
+name: selftest
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest ruff
+      - name: Lint (undefined names / syntax)
+        run: ruff check --select F,E9 zeronode.py zeronode_parts packaging/build.py packaging/release.py
+      - name: Self-test + live end-to-end test (3 real nodes)
+        run: python -m pytest -q tests
+
+  # Opens the real window and clicks through every page, tab and address-bar action.
+  ui-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ZERONODE_HOME: ${{ github.workspace }}/ui-home
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: UI smoke test (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          xvfb-run -a python zeronode.py --ui-smoke
+      - name: UI smoke test (Windows desktop)
+        if: runner.os == 'Windows'
+        run: python zeronode.py --ui-smoke

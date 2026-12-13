@@ -1,0 +1,62 @@
+name: build
+
+# Builds the distributable apps and tests them:
+#   Windows -> ZeroNode-windows-x86_64.exe   (single file, Tor bundled)
+#   Linux   -> ZeroNode-x86_64.AppImage       (+ ZeroNode-linux-x86_64.tar.gz)
+# Run it from the Actions tab, or push a tag like v8.0.0 to also attach the files to a GitHub release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-22.04   # older glibc = the AppImage runs on more Linux distributions
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r packaging/requirements-build.txt
+      - name: Build + test (Windows)
+        if: runner.os == 'Windows'
+        run: python packaging/build.py --with-tor --test --allow-system-python
+      - name: Build + test (Linux, virtual display for the UI test)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          xvfb-run -a python packaging/build.py --with-tor --test --allow-system-python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZeroNode-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "ZeroNode $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" artifacts/*/* --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,30 @@
+__pycache__/
+.ruff_cache/
+tor-bundle/
+tor-bundle.old/
+build/
+dist/
+.venv-build/
+
+# Python / test caches
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Never publish keys, identities, backups or profile data
+*.pem
+*.key
+*.znbackup
+release-key*
+.zeronode*/
+.zeronode-backup/
+*.part
+*.part.state
+
+# Local virtual environments and editor files
+.venv*/
+venv/
+.idea/
+.vscode/
+*.swp
+.DS_Store

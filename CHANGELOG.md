@@ -1,0 +1,12 @@
+# Changelog
+
+## 8.0.0-alpha — first public release
+
+- Tor-only private messenger, file sharing, private groups (chat, forum, files, roles, bans, key rotation,
+  limited invite links, announcement and slow mode), websites that exist only inside ZeroNode (from a folder,
+  a blog, or the built-in page editor with templates), ZeroNode search, mailbox delivery through friends.
+- Files of any size (streamed hashing), sharing queue with progress, sharing and seeding continue after a
+  restart, waiting list for downloads, per-download pause/priority, watch while downloading, seeding limits.
+- @mentions and a replies inbox, backups kept by friends, local problem reports, data usage, connection doctor.
+- Signed updates for the source version (`zeronode-source.zip` + signature), app builds for Windows and Linux.
+- Licensed under the GNU GPL v3.0 or later.
