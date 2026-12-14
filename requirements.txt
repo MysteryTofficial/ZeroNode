@@ -3,3 +3,4 @@ blake3>=0.3
 tkinterweb>=4.0
 Pillow>=11.0
 pystray>=0.19; sys_platform == 'win32'
+certifi>=2024.2.2           # trusted HTTPS authorities for the app builds (Linux distros keep theirs in different places)

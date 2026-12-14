@@ -11054,7 +11054,7 @@ def _clearnet_https_get(url: str, max_bytes: int, timeout: float = 120.0) -> byt
     if not url.startswith("https://"):
         raise RuntimeError("refusing non-HTTPS download")
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    context = ssl.create_default_context()
+    context = tls_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
         if not str(response.geturl()).startswith("https://"):
             raise RuntimeError("redirected to a non-HTTPS URL")
@@ -12028,6 +12028,37 @@ UPDATE_HTTP_MAX_ASSET = 512 * 1024 * 1024
 UPDATE_HTTP_USER_AGENT = "Mozilla/5.0"
 
 
+# Where Linux distributions (and macOS) keep the trusted certificate authorities. An app build carries its own
+# Python, built on Ubuntu, which only looks in Ubuntu's place — on Fedora & co. it found none ("unable to get local
+# issuer certificate") and every HTTPS request failed.
+_SYSTEM_CA_FILES = (
+    "/etc/pki/tls/certs/ca-bundle.crt",                    # Fedora, RHEL, CentOS
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",   # Fedora, RHEL (the file behind it)
+    "/etc/ssl/certs/ca-certificates.crt",                  # Debian, Ubuntu, Arch, Gentoo
+    "/etc/ssl/ca-bundle.pem",                              # openSUSE
+    "/etc/ssl/cert.pem",                                   # Alpine, macOS, BSD
+    "/usr/local/etc/openssl@3/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem",  # Homebrew
+)
+
+
+def tls_context(use_defaults: bool = True) -> ssl.SSLContext:
+    """A certificate-checking TLS context that finds trusted authorities on every system: Python's default first,
+    then the system's own list, then certifi (Mozilla's list, bundled in the apps). Verification is never relaxed."""
+    context = ssl.create_default_context() if use_defaults else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if context.cert_store_stats().get("x509_ca", 0):
+        return context
+    for path in _SYSTEM_CA_FILES:
+        if os.path.isfile(path):
+            with contextlib.suppress(OSError, ssl.SSLError):
+                context.load_verify_locations(cafile=path)
+                if context.cert_store_stats().get("x509_ca", 0):
+                    return context
+    with contextlib.suppress(ImportError, OSError, ssl.SSLError):
+        import certifi  # bundled in the app builds; optional when running from source
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 async def tor_https_get(
     tor: "TorTransportManager",
     url: str,
@@ -12047,7 +12078,7 @@ async def tor_https_get(
     Returns ``(status, body)``. When *on_chunk* is given the body is streamed to
     it instead of being buffered (``body`` is then ``b""``).
     """
-    ssl_context = ssl.create_default_context()
+    ssl_context = tls_context()
     for _hop in range(max_redirects + 1):
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.hostname:
@@ -12975,6 +13006,7 @@ def legal_html() -> str:
             "app builds with its license texts.</li>"
             "<li><b>Python</b> (PSF License) and <b>Tcl/Tk</b> (BSD-style), <b>cryptography</b> (Apache-2.0 / BSD), "
             "<b>blake3</b> (CC0 / Apache-2.0), <b>tkinterweb</b> and Tkhtml (MIT / BSD), <b>Pillow</b> (MIT-CMU / HPND), "
+            "<b>certifi</b> (MPL-2.0), "
             "<b>pystray</b> on Windows (LGPL-3.0).</li>"
             "<li>Emoji graphics: <b>Twemoji</b> 15.1 — © Twitter, Inc. and other contributors, licensed under "
             "CC-BY 4.0 (creativecommons.org/licenses/by/4.0), resized.</li></ul>"
@@ -29736,6 +29768,13 @@ def run_selftest(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(app_root, ignore_errors=True)
 
+    fallback_ctx = tls_context(use_defaults=False)  # as if Python's own default had found nothing (an app on Fedora)
+    has_source = any(os.path.isfile(p) for p in _SYSTEM_CA_FILES) or importlib.util.find_spec("certifi") is not None
+    check("HTTPS certificates are found on every system (Python's default, the system's list, or certifi) — an app "
+          "built on Ubuntu found none on Fedora; checking is never switched off",
+          (fallback_ctx.cert_store_stats().get("x509_ca", 0) > 0 or not has_source)
+          and fallback_ctx.verify_mode == ssl.CERT_REQUIRED and fallback_ctx.check_hostname,
+          f"{fallback_ctx.cert_store_stats()}")
     web_release = release_from_tag("v8.0.1-alpha", "Owner", "Repo")
     web_names = {a["name"] for a in web_release["assets"]}
     check("update check without GitHub's API limit: the newest tag is read from the releases page redirect, and the "

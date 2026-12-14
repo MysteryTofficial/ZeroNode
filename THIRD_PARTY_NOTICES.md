@@ -18,6 +18,7 @@ content. All of these licenses are compatible with the GPL v3.
 | **blake3** (Python bindings) | CC0-1.0 or Apache-2.0 (dual) | |
 | **tkinterweb** / **Tkhtml** | MIT / BSD-style | |
 | **Pillow** | MIT-CMU (HPND) | |
+| **certifi** | MPL-2.0 | Mozilla's list of trusted certificate authorities, used when the system's list can't be found. Source: <https://github.com/certifi/python-certifi> |
 | **pystray** (Windows build only) | LGPL-3.0 | You may replace it: the complete source of ZeroNode and the build script (`packaging/build.py`) are public, so the app can be rebuilt with a modified pystray. |
 | **PyInstaller** bootloader (used to build the apps) | GPL-2.0 with the bootloader exception | The exception allows bundling programs under any license. |
 
