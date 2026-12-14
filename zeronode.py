@@ -11393,9 +11393,13 @@ def pgp_verify_detached(
 
 
 def verify_tor_signature(target: Path, signature: Path, key_material: bytes, workdir: Path) -> tuple[bool, str]:
-    """gpg when it is installed (battle-tested), otherwise the built-in verifier — no install needed."""
-    if shutil.which("gpg") or shutil.which("gpg2"):
-        return verify_with_gpg(target, signature, key_material, workdir)
+    """gpg when it is installed and works (battle-tested), otherwise the built-in verifier — no install needed.
+    Windows always uses the built-in one: the gpg that comes with Git there is a Unix-style program that can't use
+    Windows paths for its keyring, so it failed before checking anything. A signature gpg REJECTS is never retried."""
+    if sys.platform != "win32" and (shutil.which("gpg") or shutil.which("gpg2")):
+        ok, detail = verify_with_gpg(target, signature, key_material, workdir)
+        if ok or "did NOT verify" in detail:
+            return ok, detail
     return pgp_verify_detached(target.read_bytes(), signature.read_bytes(), key_material, TOR_SIGNING_KEY_FPR)
 
 
