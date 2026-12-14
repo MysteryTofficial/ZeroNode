@@ -234,7 +234,11 @@ UPDATE_CHECK_URL = f"{GITHUB_API_ROOT}/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releas
 # it: with 3 keys (your computer, GitHub Actions, a paper backup) and 2 required, a stolen key alone can't publish an
 # update, and a lost one doesn't stop you. A release signed by 2 keys can ship a new key list (rotation).
 # Empty = updates are announced but never installed automatically.
-RELEASE_SIGNING_PUBKEYS: tuple[str, ...] = ()
+RELEASE_SIGNING_PUBKEYS: tuple[str, ...] = (
+    "7937e29a839337d3bca89f36d6464a59b670736dd5facecd7ab327222e9ccd0d",  # laptop key
+    "68a4cb2c9067c666d3f613a1bad3b4c53de45645864d4a59e4e59329fb6ab159",  # GitHub Actions key
+    "840334a8dfd1d2c6ceb1fd722fc2df8ae5718633c70ce3b1334fce3633f8aff4",  # paper key (emergency)
+)
 RELEASE_SIGNATURES_REQUIRED = 2
 RELEASE_SIGNING_PUBKEY = ""  # (older single-key setting — still accepted, counts as one of the keys)
 RELEASE_ASSET_NAME = "zeronode-source.zip"   # zeronode.py + zeronode_parts/ (+ docs, LICENSE), signed as one file

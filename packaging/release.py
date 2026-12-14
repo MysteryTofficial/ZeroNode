@@ -75,8 +75,27 @@ def paper_code(raw: bytes) -> str:
     return " ".join(groups[:8]) + "\n" + " ".join(groups[8:]) + "   check: " + check
 
 
+def _paper_letters(text: str) -> str:
+    return re.sub(r"[^0-9a-f]", "", text.lower().replace("check", ""))
+
+
+def ask_paper_code() -> bytes:
+    """Type the paper key in, visibly, over as many lines as you like (e.g. the two lines as written down)."""
+    print("Type the paper key from your paper — both lines, then the 4 'check' characters. Spaces don't matter;")
+    print("press Enter after each line. (Make sure nobody is watching your screen.)")
+    while True:
+        letters = ""
+        while len(letters) < 68:
+            line = input(f"  ({68 - len(letters)} characters to go) > ")
+            letters += _paper_letters(line)
+        try:
+            return parse_paper_code(letters)
+        except ValueError as exc:
+            print(f"  {exc} — let's start again.")
+
+
 def parse_paper_code(text: str) -> bytes:
-    letters = re.sub(r"[^0-9a-fA-F]", "", text.lower().replace("check", ""))
+    letters = _paper_letters(text)
     if len(letters) != 68:
         raise ValueError(f"expected 64 + 4 hex characters, got {len(letters)}")
     raw, check = bytes.fromhex(letters[:64]), letters[64:]
@@ -129,8 +148,8 @@ def setup(zn, key_path: Path) -> int:
           f"   New repository secret.  Name: {CI_KEY_ENV}   Secret:\n\n   {raw(keys['ci']).hex()}\n")
     print("3) PAPER KEY — write this down on paper NOW (it's not saved anywhere) and keep the paper safe:\n")
     print("   " + paper_code(raw(keys["paper"])).replace("\n", "\n   ") + "\n")
-    print(f"The three public keys are now in zeronode.py — commit and push it. Then clear this terminal "
-          f"(it shows the CI and paper keys).\n{bar}")
+    print(f"The three public keys are now in zeronode.py — commit and push it. Then close this terminal: it shows\n"
+          f"the CI and paper keys. Never paste this output anywhere (a chat, an issue, a message).\n{bar}")
     return 0
 
 
@@ -168,7 +187,8 @@ def rotate(zn, role: str, key_path: Path) -> int:
         shown = (f"New CI key — in GitHub → Settings → Secrets and variables → Actions, UPDATE the secret {CI_KEY_ENV}"
                  f" to:\n\n   {raw.hex()}")
     else:
-        shown = "New paper key — write it down and destroy the old paper:\n\n   " + paper_code(raw).replace("\n", "\n   ")
+        shown = ("New paper key — write it down and destroy the old paper:\n\n   " + paper_code(raw).replace("\n", "\n   ")
+                 + "\n\n(Never paste this output anywhere — not into a chat, an issue or a message.)")
     (ROOT / "zeronode.py").write_text(source[:found.start(1)] + public + source[found.end(1):], encoding="utf-8")
     print(f"\n{bar}\n{shown}\n\nzeronode.py now trusts the new {role} key instead of the old one. Next:\n"
           "  1. commit and push zeronode.py\n"
@@ -187,13 +207,7 @@ def load_keys(zn, args) -> list:
         password = getpass.getpass(f"Password for {Path(path).name}: ").encode() if b"ENCRYPTED" in pem else None
         keys.append(serialization.load_pem_private_key(pem, password=password))
     if args.paper:
-        while True:
-            try:
-                keys.append(Ed25519PrivateKey.from_private_bytes(parse_paper_code(
-                    getpass.getpass("Type the paper key (spaces don't matter, include the check characters): "))))
-                break
-            except ValueError as exc:
-                print(f"  {exc} — try again.")
+        keys.append(Ed25519PrivateKey.from_private_bytes(ask_paper_code()))
     if args.ci:
         secret = os.environ.get(CI_KEY_ENV, "").strip()
         if not re.fullmatch(r"[0-9a-fA-F]{64}", secret):
