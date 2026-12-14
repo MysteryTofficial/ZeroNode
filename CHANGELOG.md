@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **🌐 Web interface:** use ZeroNode from a browser — on the same computer or (HTTPS) from your home network; off by
+  default, password-protected. Never forward its port to the internet.
+- **Home server:** `install-server.sh` installs ZeroNode on Debian (e.g. a Proxmox LXC) as an always-on systemd
+  service with the web interface — no Docker; it installs signed updates by itself.
+- **📂 Downloads folder** can be chosen (Settings → Network).
 - **📱 Linked devices:** use ZeroNode on several computers as one person — friends, private chats, groups, bookmarks
   and muted chats are shared; friends see one contact. Each computer keeps its own keys (signed both ways).
 - **Offline delivery in groups:** a post made while no other member is online is sealed for members and left with

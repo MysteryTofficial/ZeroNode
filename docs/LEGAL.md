@@ -42,6 +42,8 @@ No software is perfectly secure; do not let your safety depend on ZeroNode alone
   address.
 - The only direct internet connection is downloading Tor itself (when it isn't bundled), from
   `dist.torproject.org`. The check for new ZeroNode versions asks GitHub's public API, **through Tor**.
+- The optional web interface is served by your own computer or server only; ZeroNode never offers it to the
+  internet. Making it reachable from the internet (port forwarding) is against the instructions and at your own risk.
 - Problem reports are saved only on your computer, with your addresses and folders masked. You decide whether
   to send one to anyone.
 - Things you deliberately share with others (messages, files, websites, search listings you opt into, backups you

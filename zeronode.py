@@ -268,6 +268,7 @@ def app_resource_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     return Path(meipass) if meipass else Path(__file__).resolve().parent
 DOWNLOADS_DIR = ZERONODE_HOME / "downloads"
+OLD_DOWNLOAD_DIRS: list[Path] = []   # earlier downloads folders (Settings → Network → Downloads folder)
 ZERONODE_BASE_HOME = ZERONODE_HOME
 CLEARNET_PROFILE_DIR = "clearnet"  # removed mode; old data there is left alone
 
@@ -6769,6 +6770,11 @@ def html_to_text(html: str) -> tuple[str, str]:
     return (html_unescape(match.group(1)).strip() if match else ""), text
 
 
+from zeronode_parts.webui import (  # noqa: E402 - the web interface (browser access to this ZeroNode)
+    WEB_DEFAULT_PORT, WEB_DISCLAIMER, WebBackend, WebServer, ensure_tls_certificate, hash_web_password,
+    lan_addresses,
+)
+from zeronode_parts.webui import tls_context as web_tls_context  # noqa: E402
 from zeronode_parts.media import (  # noqa: E402 - stdlib-only helpers, moved out of this file
     VoiceRecorder, is_voice_attachment, pdf_first_page_png, pdf_summary, play_audio, wav_info, wav_waveform_png,
 )
@@ -7190,6 +7196,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_sound": "chime",     # sound for a new message: "chime" / "pop" / "off"
     "quiet_hours": "",           # "22-7" = no sounds or pop-ups from 22:00 to 07:00 ("" = never quiet)
     "muted_chats": [],           # "friend:<id>" / "group:<id>": no sound or pop-up (unread counts still show)
+    "web_ui": False,             # the web interface (use ZeroNode from a browser) — needs web_password
+    "web_bind": "local",         # "local" = this computer only (http://127.0.0.1) · "lan" = home network (HTTPS)
+    "web_port": WEB_DEFAULT_PORT,
+    "web_password": "",          # scrypt hash of the web interface password
+    "server_auto_update": True,  # --server: install signed updates by itself and restart
+    "downloads_dir": "",         # where downloads are saved ("" = the "downloads" folder in ZeroNode's folder)
+    "downloads_prev": [],        # earlier downloads folders (interrupted downloads there still resume)
     "device_name": "",           # this computer's name among your linked devices ("" = the computer's own name)
     "my_devices": {},            # node id -> {name, ed, x, onion, port, linked, cert, their_cert}: your other devices
     "device_revoked": {},        # node id -> when you unlinked it (its old certificates no longer count)
@@ -9315,6 +9328,7 @@ class TransferManager:
         self.session = session
         self.store = store
         self.downloads_dir = Path(downloads_dir)
+        self.old_download_dirs: list[Path] = []  # earlier downloads folders: interrupted downloads there still resume
         self._post_log = post_log
         self._on_change = on_change or (lambda: None)
         self.paused = False                 # pause every download and upload
@@ -9977,7 +9991,10 @@ class TransferManager:
                 state["state_path"].unlink(missing_ok=True)
         target = unique_file_path(self.downloads_dir, _safe_filename(record.name))  # its own name, like a browser
         try:
-            part.replace(target)
+            try:
+                part.replace(target)
+            except OSError:  # (resumed from an earlier downloads folder on another disk)
+                shutil.move(str(part), str(target))
         except OSError as error:
             self._fail(record, f"could not save the finished file: {error}")
             return
@@ -10028,7 +10045,12 @@ class TransferManager:
 
     # -- resume support -----------------------------------------------------
     def _partial_paths(self, content_id: str, name: str) -> tuple[Path, Path]:
-        part = self.downloads_dir / f"{content_id[:8]}_{_safe_filename(name)}.part"
+        filename = f"{content_id[:8]}_{_safe_filename(name)}.part"
+        for folder in self.old_download_dirs:  # started before the downloads folder was changed: continue it there
+            old = folder / filename
+            if old.with_name(old.name + ".state").is_file():
+                return old, old.with_name(old.name + ".state")
+        part = self.downloads_dir / filename
         return part, part.with_name(part.name + ".state")
 
     def _save_partial(self, record: TransferRecord, state: dict[str, Any]) -> None:
@@ -10080,10 +10102,10 @@ class TransferManager:
     def resumable_downloads(self) -> list[dict[str, Any]]:
         """Interrupted downloads found on disk: ``{content_id, name, group_id, have, total}``."""
         found: list[dict[str, Any]] = []
-        try:
-            entries = list(self.downloads_dir.glob("*.part.state"))
-        except OSError:
-            return found
+        entries: list[Path] = []
+        for folder in [self.downloads_dir, *self.old_download_dirs]:
+            with contextlib.suppress(OSError):
+                entries += list(folder.glob("*.part.state"))
         for path in entries:
             try:
                 meta = json.loads(path.read_text(encoding="utf-8"))
@@ -11202,10 +11224,10 @@ def release_version_of(data: bytes) -> Optional[str]:
 
 
 SOURCE_RELEASE_FILES = ("zeronode.py", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "requirements.txt",
-                        "start-zeronode.sh", "ZeroNode.command", "ZeroNode.bat")
+                        "start-zeronode.sh", "ZeroNode.command", "ZeroNode.bat", "install-server.sh")
 _SOURCE_MEMBER_RE = re.compile(r"^(zeronode\.py|zeronode_parts/[A-Za-z0-9_]+\.py|docs/[A-Za-z0-9_.-]+\.md|LICENSE|"
                                r"THIRD_PARTY_NOTICES\.md|README\.md|requirements\.txt|start-zeronode\.sh|"
-                               r"ZeroNode\.command|ZeroNode\.bat)$")
+                               r"ZeroNode\.command|ZeroNode\.bat|install-server\.sh)$")
 
 
 def make_source_release(root: Path, out: Path) -> Path:
@@ -15220,6 +15242,11 @@ def _network_extras(ctx: dict[str, Any]) -> str:
     up = int(settings.get("bw_up_kib")) if settings is not None else 0
     paused = bool(settings.get("transfers_paused")) if settings is not None else False
     rows = (
+        ("📂 Downloads folder", f'<span class="mono">{html_escape(str(ctx.get("downloads_dir") or DOWNLOADS_DIR))}</span>'
+         ' &nbsp;<a href="p2p://downloads/choose">change…</a>'
+         + (' · <a href="p2p://downloads/reset">use the default</a>' if settings is not None and settings.get("downloads_dir") else "")
+         + ' · <a href="p2p://downloads/open">open</a><br><span class="muted">Where downloaded files are saved. Files '
+           "you downloaded before stay where they are.</span>"),
         ("⬇ Download limit", (f"{down} KiB/s" if down else "unlimited") + ' &nbsp;<a href="p2p://set/bw_down_kib/ask">change</a>'),
         ("⬆ Upload limit", (f"{up} KiB/s" if up else "unlimited") + ' &nbsp;<a href="p2p://set/bw_up_kib/ask">change</a>'),
         ("⏯ Transfers", ('<b style="color:%s">paused</b> &nbsp;<a href="p2p://set/transfers_paused/off">resume all</a>'
@@ -15346,7 +15373,166 @@ def _appearance_body(ctx: dict[str, Any]) -> str:
         _switch_row(ctx, "run_in_background", "🗕 Keep running in the background", tray_note),
         _switch_row(ctx, "autostart", "🚀 Start with the computer", "Starts minimized when you log in."),
     )
-    return _kv_table(rows) + _link_list((("👋 Show the welcome guide again", "p2p://welcome"),))
+    return _kv_table(rows) + _link_list((("👋 Show the welcome guide again", "p2p://welcome"),)) + _web_ui_section(ctx)
+
+
+def _web_ui_section(ctx: dict[str, Any]) -> str:
+    """🌐 Web interface: use this ZeroNode from a browser (this computer, or other devices in your home network)."""
+    settings = ctx.get("settings")
+    if settings is None:
+        return ""
+    on, bind, port = bool(settings.get("web_ui")), settings.get("web_bind"), int(settings.get("web_port"))
+    urls = ctx.get("web_urls") or []
+    state = (f'<b style="color:{COLOR_SUCCESS}">on</b> — ' + " · ".join(f'<span class="mono">{html_escape(u)}</span>'
+                                                                       for u in urls)
+             if on and urls else ('<b style="color:{0}">on, but not running</b> (see the activity log)'.format(COLOR_ACCENT_RED)
+                                  if on else '<span class="muted">off</span>'))
+    rows = (
+        ("🌐 Web interface", state + " &nbsp;" + ('<a href="p2p://web/off">turn off</a>' if on else
+                                                    '<a href="p2p://web/on">turn on…</a>')),
+        ("Who can reach it", " · ".join(
+            f"<b>{label}</b>" if value == bind else f'<a href="p2p://web/bind/{value}">{label}</a>'
+            for value, label in (("local", "this computer only"), ("lan", "devices in my home network (HTTPS)")))),
+        ("Port", f'{port} &nbsp;<a href="p2p://web/port">change</a>'),
+        ("Password", ("set" if settings.get("web_password") else "not set") + ' &nbsp;<a href="p2p://web/password">'
+         + ("change" if settings.get("web_password") else "set") + "…</a>"),
+    ) + ((_switch_row(ctx, "server_auto_update", "⬆ Install updates by itself",
+                      "Signed by 2 of the 3 release keys, downloaded through Tor; the server restarts afterwards."),)
+         if ctx.get("server_mode") else ())
+    fingerprint = ctx.get("web_fingerprint", "")
+    return ("<h3>🌐 Web interface</h3><p>Use this ZeroNode from a browser — on this computer, or from your phone or "
+            "another computer at home. It shows the same pages and does the same things; it's off until you turn it "
+            "on, and always asks for its own password.</p>" + _kv_table(rows)
+            + (f'<p class="muted">In the home network the browser warns once about the certificate (ZeroNode made it '
+               f'itself). Check that it shows this SHA-256 fingerprint:<br><span class="mono">{html_escape(fingerprint)}'
+               "</span></p>" if bind == "lan" and fingerprint else "")
+            + f'<p style="border-left:3px solid {COLOR_ACCENT_RED};padding-left:10px">⚠ <b>{html_escape(WEB_DISCLAIMER)}</b></p>')
+
+
+class _WebNeedInput(Exception):
+    """A web click reached a question (a dialog in the desktop app): the browser asks it, then runs the click again."""
+
+    def __init__(self, need: dict[str, Any]) -> None:
+        super().__init__(need.get("title", ""))
+        self.need = need
+
+
+class _WebUnsupported(Exception):
+    pass
+
+
+class _WebComposer:
+    """Stands in for the forum/notes editor window during a web click (the browser shows a form instead)."""
+
+    def __init__(self, _parent: Any, group_name: str, replying_to: str = "", flairs: Any = (), can_pin: bool = False,
+                 reply_text: str = "", editing: bool = False) -> None:
+        self.result: Optional[dict[str, Any]] = None
+        self.replying_to, self.reply_text = replying_to, reply_text
+        self.heading = ("Edit" if editing else "Write a comment" if replying_to else "New post") + f" · {group_name}"
+        self.initial = {"title": "", "body": ""}
+
+    def title(self, text: Optional[str] = None) -> None:
+        if text:
+            self.heading = text
+
+    def set_values(self, title: str = "", flair: str = "", color: str = "", tags: str = "", body: str = "") -> None:
+        self.initial = {"title": title, "body": body}
+
+
+def _web_blocked(*_args: Any, **_kwargs: Any) -> Any:
+    raise _WebUnsupported("This needs the desktop app (it opens a window there) — it isn't in the web interface yet.")
+
+
+def _web_dialog_modules() -> tuple[Any, Any, Any]:
+    """tkinter's dialog modules — or stand-ins when this Python has no tkinter (a server)."""
+    try:
+        from tkinter import filedialog as fd, messagebox as mb, simpledialog as sd
+        return sd, mb, fd
+    except ImportError:
+        pass
+    import types as _types
+    package = sys.modules.get("tkinter") or _types.ModuleType("tkinter")
+    mods = []
+    for sub in ("simpledialog", "messagebox", "filedialog"):
+        module = sys.modules.get(f"tkinter.{sub}") or _types.ModuleType(f"tkinter.{sub}")
+        sys.modules[f"tkinter.{sub}"] = module
+        setattr(package, sub, module)
+        mods.append(module)
+    sys.modules.setdefault("tkinter", package)
+    return mods[0], mods[1], mods[2]
+
+
+class AppWebBackend(WebBackend):
+    """The web server's view of the app: pages, clicks and messages all run on the app's own UI thread."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.server: Optional[WebServer] = None
+
+    async def _ui(self, fn: Callable[..., Any], *args: Any) -> Any:
+        import concurrent.futures
+        future: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
+
+        def run() -> None:
+            try:
+                future.set_result(fn(*args))
+            except BaseException as exc:  # noqa: BLE001 - handed to the waiting request
+                future.set_exception(exc)
+        self.app.runtime.post_to_ui(run)
+        return await asyncio.wait_for(asyncio.wrap_future(future), timeout=120)
+
+    async def page(self, iid: str) -> dict[str, Any]:
+        return await self._ui(self.app._web_page_meta, iid)
+
+    async def view_html(self, iid: str) -> str:
+        return await self._ui(self.app._web_view_html, iid)
+
+    async def click(self, iid: str, url: str, answers: list[Any]) -> dict[str, Any]:
+        return await self._ui(self.app._web_action, iid, url, "", answers, self.server)
+
+    async def address(self, iid: str, text: str, answers: list[Any]) -> dict[str, Any]:
+        return await self._ui(self.app._web_action, iid, "", text, answers, self.server)
+
+    async def send(self, iid: str, text: str, upload: str) -> dict[str, Any]:
+        path = self.server.upload_path(upload) if (upload and self.server is not None) else None
+        return await self._ui(self.app._web_send, iid, text, path)
+
+    async def state(self) -> dict[str, Any]:
+        return {"unread": self.app.friends.total_unread()}
+
+    def resource(self, kind: str, key: str) -> Optional[bytes]:
+        key = key.strip("/")
+        if kind == "img" and _is_hex(key, 64):
+            with contextlib.suppress(OSError):
+                return (ZERONODE_HOME / THUMBS_DIR / f"{key}.png").read_bytes()
+        if kind == "qr":
+            return self.app._qr_cache.get(key, (None, None))[1]
+        if kind == "emoji":
+            return emoji_png(key)
+        return None
+
+    def file_path(self, content_id: str) -> Optional[Path]:
+        if not _is_hex(content_id, 64):
+            return None
+        path = self.app._content_path(content_id)
+        return Path(path) if path and Path(path).is_file() else None
+
+    def upload_dir(self) -> Path:
+        return ZERONODE_HOME / "web-uploads"
+
+    def password_hash(self) -> str:
+        return str(self.app.settings.get("web_password") or "")
+
+    def nav_items(self) -> list[dict[str, Any]]:
+        return [{"iid": iid, "label": tr(text), "child": parent is not None} for iid, parent, text in TREE_STRUCTURE]
+
+    def info(self) -> dict[str, Any]:
+        name = self.app.friends.profile_name or ""
+        return {"title": f"ZeroNode — {name}" if name else "ZeroNode", "version": __version__,
+                "device": self.app._device_name()}
+
+    def log(self, tag: str, message: str) -> None:
+        self.app._post_log(tag, message)
 
 
 _MENTION_ALL_RE = re.compile(r"(?<![\w@])@(everyone|all|here)\b", re.IGNORECASE)
@@ -16475,6 +16661,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._device_tokens: dict[str, float] = {}         # link codes we showed: token -> expires (one use each)
         self._pending_device_links: dict[str, str] = {}    # "host:port" -> token: link to that device once connected
         self.settings = AppSettings(ZERONODE_HOME)
+        self._apply_downloads_dir()  # (the folder chosen in the settings)
         self._reveal_until = 0.0
         self._reveal_token = ""
         self._locked = False
@@ -16665,6 +16852,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.runtime.submit(self._update_loop())
 
         self.after(800, self._enable_drag_and_drop)  # drop files on the window (if tkinterdnd2 is there)
+        if not getattr(args, "ui_smoke", False):
+            self.after(1500, self._web_start)  # the web interface, if it's switched on
 
         # Land on Home.
         self.tree.selection_set(HOME_PAGE)
@@ -16694,7 +16883,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _on_backup_identity(self) -> None:
         """Export a password-encrypted backup so the owner can move PCs and keep their node id."""
-        if not TK_AVAILABLE:
+        if not (TK_AVAILABLE or getattr(self, "_web_asking", False)):  # (the web interface asks too)
             return
         from tkinter import simpledialog
         if not CRYPTO_AVAILABLE:
@@ -16778,7 +16967,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _on_restore_identity(self) -> None:
         """Import a password-encrypted backup, replacing the local identity (then restart)."""
-        if not TK_AVAILABLE:
+        if not (TK_AVAILABLE or getattr(self, "_web_asking", False)):  # (the web interface asks too)
             return
         from tkinter import simpledialog
         if not CRYPTO_AVAILABLE:
@@ -16813,7 +17002,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             pass
 
     def _on_create_group(self) -> None:
-        if not TK_AVAILABLE:
+        if not (TK_AVAILABLE or getattr(self, "_web_asking", False)):  # (the web interface asks too)
             return
         from tkinter import simpledialog
         name = simpledialog.askstring("Create Private Group", "Group name:", parent=self)
@@ -16832,7 +17021,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return rec
 
     def _on_join_group(self) -> None:
-        if not TK_AVAILABLE:
+        if not (TK_AVAILABLE or getattr(self, "_web_asking", False)):  # (the web interface asks too)
             return
         from tkinter import simpledialog
         uri = simpledialog.askstring("Join Private Group", "Paste p2p://group/join URI:", parent=self)
@@ -23237,7 +23426,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if not self.groups.can_manage(group_id, me):
             self.log("err", "Only the owner or an admin can change admin roles.")
             return
-        if not TK_AVAILABLE:
+        if not (TK_AVAILABLE or getattr(self, "_web_asking", False)):  # (the web interface asks too)
             return
         from tkinter import simpledialog
         node_id = simpledialog.askstring(
@@ -23601,6 +23790,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                         "bytes": self.site_seeds.total_bytes()},
             "contact": contact_link(onion_now, TOR_VIRTUAL_PORT, self.friends.profile_name) if onion_now else "",
             "device_name": self._device_name(),
+            "downloads_dir": str(DOWNLOADS_DIR),
+            "web_urls": self._web_urls(),
+            "server_mode": isinstance(self, ServerNode),
+            "web_fingerprint": getattr(self, "_web_fingerprint", ""),
             "device_code": (self._device_code[0] if getattr(self, "_device_code", None)
                             and self._device_code[1] > time.time() else ""),
             "friends": self.friends,
@@ -23939,6 +24132,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return self._handle_chat_tool(segments)
         if action == "device" and segments:
             return self._handle_device_action(segments)
+        if action == "downloads":
+            return self._handle_downloads_action(segments)
+        if action == "web":
+            return self._handle_web_action(segments)
         if action == "vault" and segments:
             return self._handle_vault_action(segments)
         if action == "identity" and segments:
@@ -25227,6 +25424,397 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         except Exception as exc:  # pragma: no cover - platform specific
             self.log("err", f"Could not open {path}: {exc}")
 
+    def _apply_downloads_dir(self) -> None:
+        """Use the downloads folder chosen in the settings (falls back to the default if it's gone)."""
+        global DOWNLOADS_DIR, OLD_DOWNLOAD_DIRS
+        chosen = str(self.settings.get("downloads_dir") or "")
+        folder = Path(chosen).expanduser() if chosen else ZERONODE_HOME / "downloads"
+        if chosen and not folder.is_dir():
+            self._post_log("err", f"The downloads folder {folder} isn't there (unplugged drive?) — saving to "
+                                  f"{ZERONODE_HOME / 'downloads'} until it's back.")
+            folder = ZERONODE_HOME / "downloads"
+        DOWNLOADS_DIR = folder
+        self.transfers.downloads_dir = folder
+        old = [Path(p) for p in self.settings.get("downloads_prev") if isinstance(p, str)]
+        self.transfers.old_download_dirs = [p for p in old + [ZERONODE_HOME / "downloads"] if p != folder]
+        OLD_DOWNLOAD_DIRS = list(self.transfers.old_download_dirs)
+
+    def _set_downloads_dir(self, folder: str) -> bool:
+        """Change where downloads go (Tk thread). Checks the folder can be written to first."""
+        path = Path(folder).expanduser() if folder else ZERONODE_HOME / "downloads"
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / f".zeronode-write-test-{secrets.token_hex(4)}"
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as exc:
+            self.log("err", f"Can't save downloads in {path}: {exc}")
+            return False
+        previous = str(DOWNLOADS_DIR)
+        prev = [p for p in self.settings.get("downloads_prev") if p != str(path)]
+        if previous != str(path):
+            prev = ([previous] + [p for p in prev if p != previous])[:5]
+        self.settings.set("downloads_prev", prev)
+        self.settings.set("downloads_dir", str(path) if folder else "")
+        self._apply_downloads_dir()
+        self.log("ok", f"📂 New downloads are saved in {path}. Downloads already in progress finish where they started.")
+        return True
+
+    # -- the web interface -----------------------------------------------------------------------------
+    def _web_urls(self) -> list[str]:
+        server = getattr(self, "_web_server", None)
+        if server is None or server.server is None:
+            return []
+        port = server.port
+        if server.tls is None:
+            return [f"http://127.0.0.1:{port}"]
+        return [f"https://{address}:{port}" for address in lan_addresses()] or [f"https://<this computer>:{port}"]
+
+    def _web_start(self) -> None:
+        """Start (or restart) the web interface as the settings say (any thread)."""
+        self._web_stop()
+        if not self.settings.get("web_ui"):
+            return
+        if not self.settings.get("web_password"):
+            self._post_log("err", "Web interface: set its password first (Settings → Appearance & system).")
+            return
+        lan = self.settings.get("web_bind") == "lan"
+        tls = None
+        if lan:
+            try:
+                cert, key, self._web_fingerprint = ensure_tls_certificate(ZERONODE_HOME / "web-tls")
+                tls = web_tls_context(cert, key)
+            except Exception as exc:  # noqa: BLE001 - e.g. cryptography too old
+                self._post_log("err", f"Web interface: couldn't make its HTTPS certificate ({exc}) — not started.")
+                return
+        backend = AppWebBackend(self)
+        server = WebServer(backend, "0.0.0.0" if lan else "127.0.0.1", int(self.settings.get("web_port")), tls)
+        backend.server = server
+        self._web_server = server
+        self.runtime.submit(self._web_start_task(server))
+
+    async def _web_start_task(self, server: WebServer) -> None:
+        try:
+            await server.start()
+        except OSError as exc:
+            self._post_log("err", f"Web interface: can't use port {server.port} ({exc.strerror or exc}) — change the "
+                                  "port in Settings → Appearance & system.")
+            server.server = None
+            return
+        self._post_log("ok", "🌐 Web interface running: " + " · ".join(self._web_urls())
+                       + (" — home network: never forward this port on your router." if server.tls else ""))
+        self.runtime.post_to_ui(self._reload_current_page)
+
+    def _web_stop(self) -> None:
+        server = getattr(self, "_web_server", None)
+        self._web_server = None
+        if server is not None and server.server is not None:
+            self.runtime.submit(server.stop())
+
+    def _handle_web_action(self, segments: list[str]) -> bool:
+        """p2p://web/{on,off,bind/<local|lan>,port,password} (UI thread)."""
+        from tkinter import messagebox, simpledialog
+        action = segments[0] if segments else ""
+        if action in ("on", "password"):
+            first = simpledialog.askstring("Web interface password", "Password for the web interface (at least 10 "
+                                           "characters — it protects your messages):", show="•", parent=self)
+            if not first:
+                return True
+            if len(first) < 10:
+                self.log("err", "Use at least 10 characters.")
+                return True
+            again = simpledialog.askstring("Web interface password", "The same password again:", show="•", parent=self)
+            if again != first:
+                self.log("err", "The two passwords were different — nothing changed.")
+                return True
+            self.settings.set("web_password", hash_web_password(first))
+            if action == "on":
+                self.settings.set("web_ui", True)
+            self.log("ok", "🌐 Web interface password set.")
+            self._web_start()
+        elif action == "off":
+            self.settings.set("web_ui", False)
+            self._web_stop()
+            self.log("sys", "🌐 Web interface off.")
+        elif action == "bind" and len(segments) > 1 and segments[1] in ("local", "lan"):
+            if segments[1] == "lan" and not messagebox.askyesno(
+                    "Web interface in your home network", "Let other devices in your home network open this ZeroNode "
+                    "in a browser (with the password, over HTTPS)?\n\n" + WEB_DISCLAIMER, parent=self):
+                return True
+            self.settings.set("web_bind", segments[1])
+            self._web_start()
+        elif action == "port":
+            port = simpledialog.askinteger("Web interface port", "Port (1024–65535):", minvalue=1024, maxvalue=65535,
+                                           initialvalue=int(self.settings.get("web_port")), parent=self)
+            if port:
+                self.settings.set("web_port", int(port))
+                self._web_start()
+        self.after(600, self._reload_current_page)
+        return True
+
+    def _web_page_meta(self, iid: str) -> dict[str, Any]:
+        """A page as the browser opens it (UI thread): what opening it does in the window (read markers …), its
+        title, whether it has the message bar, and a fingerprint to notice changes."""
+        if iid.startswith("friend:") and ":find:" not in iid:
+            friend_id = iid[len("friend:"):].split(":")[0]
+            if self.friends.mark_read(friend_id):
+                self._send_read_receipt(friend_id)
+                self.after(10, self._refresh_friend_tree)
+                self.after(10, self._update_title_unread)
+        elif iid.startswith("group:") and iid.endswith(":chat"):
+            self._autofetch_group_media(iid.split(":")[1])
+        elif iid == "inbox":
+            self.after(1500, lambda: self.settings.set("inbox_seen", time.time()))
+        html = self._web_render(iid)[1]
+        title = render_page(iid, self._web_ctx(iid))[0]
+        composer = (iid.startswith("friend:") and ":find:" not in iid) or bool(re.fullmatch(r"group:[0-9a-f]{64}:chat", iid))
+        return {"iid": iid, "title": prettify_title(title), "digest": hashlib.sha256(html.encode("utf-8", "replace")).hexdigest(),
+                "composer": composer, "unread": self.friends.total_unread()}
+
+    def _web_ctx(self, iid: str) -> dict[str, Any]:
+        saved = self._current_iid
+        self._current_iid = iid  # (a few page parts depend on the open page, e.g. the reply banner)
+        try:
+            return self._page_context()
+        finally:
+            self._current_iid = saved
+
+    def _web_render(self, iid: str) -> tuple[dict[str, Any], str]:
+        ctx = self._web_ctx(iid)
+        if iid.startswith("zsite:"):
+            html = _html_page("Website", '<p>Websites inside ZeroNode open in the desktop app — the web interface '
+                                         "doesn't show them yet.</p>")
+        else:
+            html = render_page(iid, ctx)[1]
+        return ctx, html
+
+    def _web_view_html(self, iid: str) -> str:
+        ctx, html = self._web_render(iid)
+        page = sanitize_viewer_html(html)
+        if self._privacy_masked():
+            page, hidden = mask_private_html(page)
+            if hidden:
+                page = page.replace("<body>", '<body><p class="muted" style="margin:10px 26px 0">🙈 Addresses, invite '
+                                    'links and QR codes are hidden. <a href="p2p://privacy/show">👁 Show for '
+                                    f'{PRIVACY_REVEAL_S} s</a></p>', 1)
+        page = insert_chat_images(page, ctx["thumbs"], ctx.get("qr_keys", ()))
+        return (page.replace('src="zn-img://', 'src="/res/img/').replace('src="zn-qr://', 'src="/res/qr/')
+                .replace('src="zn-emoji://', 'src="/res/emoji/'))
+
+    @contextlib.contextmanager
+    def _web_context(self, iid: str, answers: list[Any], server: Optional[WebServer]) -> Any:
+        """While a browser's click runs (UI thread): the desktop window is left alone, questions go to the browser,
+        and whatever the click wants to show (page, messages, copied text, saved files) is collected for it."""
+        out: dict[str, Any] = {"nav": None, "logs": [], "copied": "", "downloads": []}
+        answers = list(answers)
+        asked = {"n": 0}
+        saves: list[Path] = []
+
+        def take(need: dict[str, Any]) -> Any:
+            if asked["n"] < len(answers):
+                asked["n"] += 1
+                return answers[asked["n"] - 1]
+            raise _WebNeedInput(need)
+
+        def ask_text(title: str = "", prompt: str = "", initialvalue: Any = None, show: Any = None, **_k: Any) -> Any:
+            value = take({"kind": "text", "title": title, "prompt": prompt, "initial": initialvalue or "", "secret": bool(show)})
+            return None if value is None else str(value)
+
+        def ask_int(title: str = "", prompt: str = "", initialvalue: Any = None, minvalue: Any = None,
+                    maxvalue: Any = None, **_k: Any) -> Any:
+            value = take({"kind": "int", "title": title, "prompt": prompt, "initial": initialvalue})
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                return None
+            if (minvalue is not None and number < minvalue) or (maxvalue is not None and number > maxvalue):
+                out["logs"].append(("err", f"Use a number from {minvalue} to {maxvalue}."))
+                return None
+            return number
+
+        def ask_yes(title: str = "", message: str = "", **_k: Any) -> bool:
+            return bool(take({"kind": "confirm", "title": title, "prompt": message}))
+
+        def tell(title: str = "", message: str = "", **_k: Any) -> str:
+            out["logs"].append(("sys", f"{title}: {message}" if title else str(message)))
+            return "ok"
+
+        def tell_err(title: str = "", message: str = "", **_k: Any) -> str:
+            out["logs"].append(("err", f"{title}: {message}" if title else str(message)))
+            return "ok"
+
+        def pick_file(title: str = "", **_k: Any) -> str:
+            token = take({"kind": "file", "title": title or "Choose a file"})
+            path = server.upload_path(str(token)) if (server is not None and token) else None
+            return str(path) if path else ""
+
+        def pick_files(title: str = "", **_k: Any) -> tuple[str, ...]:
+            tokens = take({"kind": "files", "title": title or "Choose files"}) or []
+            paths = [server.upload_path(str(t)) for t in tokens] if server is not None else []
+            return tuple(str(p) for p in paths if p)
+
+        def pick_folder(title: str = "", initialdir: Any = None, **_k: Any) -> str:
+            value = take({"kind": "folder", "title": title or "Folder", "initial": str(initialdir or ""),
+                          "prompt": "A folder on the computer running ZeroNode (full path):"})
+            folder = str(value or "").strip()
+            if folder and not Path(folder).expanduser().is_dir():
+                out["logs"].append(("err", f"There's no folder {folder} on the computer running ZeroNode."))
+                return ""
+            return folder
+
+        def save_as(initialfile: str = "", defaultextension: str = "", **_k: Any) -> str:
+            name = Path(str(initialfile or "zeronode-export")).name or "zeronode-export"
+            if defaultextension and not name.endswith(defaultextension):
+                name += defaultextension
+            folder = ZERONODE_HOME / "web-uploads" / ("out-" + secrets.token_hex(6))
+            folder.mkdir(parents=True, exist_ok=True)
+            saves.append(folder / name)
+            return str(folder / name)
+
+        def wait_window(widget: Any = None) -> None:
+            if isinstance(widget, _WebComposer):
+                answer = take({"kind": "compose", "title": widget.heading, "title_field": not widget.replying_to,
+                               "initial": widget.initial, "prompt": widget.reply_text[:200]})
+                if isinstance(answer, dict) and str(answer.get("body", "")).strip():
+                    widget.result = {"title": str(answer.get("title", "")).strip(), "body": str(answer["body"]).strip(),
+                                     "flair": "", "color": DEFAULT_FORUM_COLOR, "tags": [], "pinned": False,
+                                     "parent": widget.replying_to}
+
+        def log(tag: str, message: str) -> None:
+            out["logs"].append((tag, str(message)))
+            original_log(tag, message)
+
+        original_log = self.log
+        sd, mb, fd = _web_dialog_modules()
+        patches: list[tuple[Any, str, Any, bool]] = []
+
+        def patch(obj: Any, name: str, value: Any) -> None:
+            had = name in getattr(obj, "__dict__", {})
+            patches.append((obj, name, obj.__dict__.get(name) if had else None, had))
+            setattr(obj, name, value)
+
+        for name, value in (("_load_page", lambda page: out.__setitem__("nav", page)),
+                            ("_reload_current_page", lambda *_a: None),
+                            ("_new_tab", lambda page=HOME_PAGE: out.__setitem__("nav", page)),
+                            ("_new_background_tab", lambda page: out.__setitem__("nav", page)),
+                            ("_copy_to_clipboard", lambda text: out.__setitem__("copied", str(text))),
+                            ("_open_path", lambda path: out["logs"].append(("sys", f"On the computer running ZeroNode: {path}"))),
+                            ("_focus_composer", lambda *_a: None), ("_focus_search", lambda *_a: None),
+                            ("_scroll_page_bottom", lambda *_a: None), ("_show_welcome", lambda *_a: None),
+                            ("wait_window", wait_window), ("log", log)):
+            patch(self, name, value)
+        for module, funcs in ((sd, {"askstring": ask_text, "askinteger": ask_int}),
+                              (mb, {"askyesno": ask_yes, "askokcancel": ask_yes, "showinfo": tell, "showwarning": tell,
+                                    "showerror": tell_err}),
+                              (fd, {"askopenfilename": pick_file, "askopenfilenames": pick_files,
+                                    "askdirectory": pick_folder, "asksaveasfilename": save_as})):
+            for name, value in funcs.items():
+                patch(module, name, value)
+        module_globals = sys.modules[__name__]
+        for name, value in (("PostComposer", _WebComposer), ("PageEditor", _web_blocked), ("UpdateDialog", _web_blocked),
+                            ("filedialog", fd)):
+            patch(module_globals, name, value)
+        if TK_AVAILABLE and tk is not None:
+            patch(tk, "Toplevel", _web_blocked)
+        saved_iid = self._current_iid
+        self._current_iid = iid
+        self._web_asking = True
+        try:
+            yield out
+        finally:
+            self._web_asking = False
+            self._current_iid = saved_iid
+            for obj, name, old, had in reversed(patches):
+                if had:
+                    setattr(obj, name, old)
+                else:
+                    with contextlib.suppress(AttributeError):
+                        delattr(obj, name)
+            for path in saves:
+                if path.is_file() and server is not None:
+                    out["downloads"].append("/api/dl/" + server.offer_download(path, path.name))
+
+    def _web_action(self, iid: str, url: str, text: str, answers: list[Any], server: Optional[WebServer]) -> dict[str, Any]:
+        """A click (or the address bar) from the browser, run exactly like in the window (UI thread)."""
+        result: dict[str, Any] = {}
+        if url:
+            m = re.match(r"^p2p://(open|reveal|play)/([0-9a-f]{64})", url)
+            if m:  # a file on the computer running ZeroNode → into the browser's downloads
+                path = self._content_path(m.group(2))
+                return {"downloads": [f"/api/file/{m.group(2)}"]} if path else {"error": "That file isn't downloaded yet."}
+        with self._web_context(iid, answers, server) as out:
+            try:
+                if url:
+                    self._on_link_click(url)
+                else:
+                    kind, value = classify_omnibox(text)
+                    if kind == "page":
+                        out["nav"] = value
+                    elif kind == "fetch":
+                        self._swarm_fetch(value)
+                        out["nav"] = "transfers"
+                    elif kind == "connect":
+                        self._connect_to_peer(*value)
+                        out["nav"] = "peers"
+                    elif kind == "contact":
+                        self._add_friend_by_address(*value)
+                        out["nav"] = "friends"
+                    elif kind == "link":
+                        self._on_link_click(value)
+                    elif kind == "search":
+                        out["nav"] = f"search:{value}"
+                    else:
+                        out["logs"].append(("err", f"Not a ZeroNode address: {str(value)[:80]}"))
+            except _WebNeedInput as need:
+                result["need"] = need.need
+            except _WebUnsupported as exc:
+                result["error"] = str(exc)
+            except Exception as exc:  # noqa: BLE001 - shown in the browser
+                result["error"] = f"That didn't work: {type(exc).__name__}: {exc}"
+                self._post_log("err", f"Web interface: {url or text[:60]} failed: {exc}")
+        if "need" in result:  # asked a question: nothing to show yet (the click runs again with the answer)
+            return {"need": result["need"]}
+        nav = out["nav"]
+        if nav is not None and nav.startswith("zsite:"):
+            result["error"] = "Websites inside ZeroNode open in the desktop app for now."
+            nav = None
+        result.update(nav=nav, logs=out["logs"][-8:], copied=out["copied"], downloads=out["downloads"])
+        return result
+
+    def _web_send(self, iid: str, text: str, upload: Optional[Path]) -> dict[str, Any]:
+        """The browser's message bar (UI thread)."""
+        if iid.startswith("friend:"):
+            kind, ident = "friend", iid.split(":")[1]
+        elif re.fullmatch(r"group:[0-9a-f]{64}:chat", iid):
+            kind, ident = "group", iid.split(":")[1]
+        else:
+            return {"error": "Open a chat first."}
+        with self._web_context(iid, [], None) as out:
+            try:
+                if upload is not None:
+                    self._send_chat_file(kind, ident, upload, clean_chat_text(text))
+                    ok = True
+                else:
+                    ok = self._send_chat(kind, ident, text)
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"Couldn't send: {exc}"}
+        return {"ok": bool(ok), "logs": out["logs"][-5:]}
+
+    def _handle_downloads_action(self, segments: list[str]) -> bool:
+        """p2p://downloads/{choose,reset,open} (Tk thread)."""
+        action = segments[0] if segments else ""
+        if action == "choose":
+            from tkinter import filedialog as _fd
+            folder = _fd.askdirectory(title="Where should downloads be saved?", initialdir=str(DOWNLOADS_DIR), parent=self)
+            if folder:
+                self._set_downloads_dir(str(folder))
+        elif action == "reset":
+            self._set_downloads_dir("")
+        elif action == "open":
+            self._open_downloads_folder()
+        self._reload_current_page()
+        return True
+
     def _open_downloads_folder(self) -> None:
         try:
             DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -25434,11 +26022,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     @staticmethod
     def _downloaded_path(target: Path) -> bool:
-        try:
-            target.resolve().relative_to(DOWNLOADS_DIR.resolve())
-            return True
-        except (ValueError, OSError):
-            return False
+        for folder in [DOWNLOADS_DIR, *OLD_DOWNLOAD_DIRS]:
+            try:
+                target.resolve().relative_to(Path(folder).resolve())
+                return True
+            except (ValueError, OSError):
+                continue
+        return False
 
     # ------------------------------------------------------------------
     # Networking tasks (asyncio thread)
@@ -26100,6 +26690,13 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
             return True
         if cmd == "groups":
             return sorted(g.group_id for g in self.groups.all())
+        if cmd == "web_enable":
+            self.settings.set("web_password", hash_web_password(str(a["password"])))
+            self.settings.set("web_port", int(a["port"]))
+            self.settings.set("web_bind", "local")
+            self.settings.set("web_ui", True)
+            self._web_start()
+            return True
         if cmd == "info":
             return {"node_id": self.node_id, "port": self._tcp_listen_port,
                     "onion": self.tor.onion_address or "", "tor": bool(self.stats.tor_available)}
@@ -26554,6 +27151,109 @@ def run_headless_node(args: argparse.Namespace) -> int:
         out.write(_RESPONSE_PREFIX + json.dumps(reply, default=str) + "\n")
         out.flush()
     node.runtime.stop(timeout=3.0)
+    return 0
+
+
+class ServerNode(HeadlessNode):  # type: ignore[misc]
+    """--server: a headless node that stays on (a home server), used through the web interface, and installs signed
+    updates of its source by itself (then exits — systemd starts the new version)."""
+
+    restart_requested = False
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        super().__init__(args)
+        self._updates_enabled = not getattr(args, "no_update_check", False)
+        if self._updates_enabled:
+            self.runtime.submit(self._update_loop())
+
+    def log(self, tag: str, message: str) -> None:
+        super().log(tag, message)
+        print(f"[{tag}] {mask_private_text(message)}", flush=True)  # → the journal (journalctl -u zeronode)
+
+    def _prompt_update(self, release: dict[str, Any], required: bool = False) -> None:
+        latest = str(release.get("tag_name", "")).lstrip("v")
+        if not (self.settings.get("server_auto_update") or required) or FROZEN or not release_keys_configured():
+            self.log("ok", f"ZeroNode v{latest} is available — update with install-server.sh (auto-update is off).")
+            return
+        assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
+        code, sig = assets.get(RELEASE_ASSET_NAME), assets.get(RELEASE_ASSET_NAME + RELEASE_SIG_SUFFIX)
+        if code is None or sig is None:
+            self.log("err", f"v{latest} has no signed {RELEASE_ASSET_NAME}; not updating.")
+            return
+        self._update_installing = latest
+        self.log("sys", f"Updating to ZeroNode v{latest} (signed; downloaded through Tor) …")
+        self.runtime.submit(self._signed_update_task(latest, str(code["browser_download_url"]), str(sig["browser_download_url"])))
+
+    def _confirm_install_update(self, version: str, code: bytes) -> None:
+        try:
+            install_source_release(code, Path(__file__).resolve(), version)
+        except Exception as exc:  # noqa: BLE001
+            self.log("err", f"Update install failed (nothing changed): {exc}")
+            self._update_installing = ""
+            return
+        self.log("ok", f"ZeroNode v{version} installed (signature verified) — restarting.")
+        ServerNode.restart_requested = True
+
+
+def run_server(args: argparse.Namespace) -> int:
+    """Run as a home server until stopped (SIGTERM from systemd, or Ctrl+C)."""
+    import signal
+    if args.web_bind or args.web_port:
+        settings = AppSettings(ZERONODE_HOME)
+        if args.web_bind:
+            settings.set("web_bind", args.web_bind)
+        if args.web_port:
+            settings.set("web_port", int(args.web_port))
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, lambda *_a: stop.set())
+    node = ServerNode(args)
+    node.settings.set("web_ui", True)
+    if not node.settings.get("web_password"):
+        node.log("err", "No web interface password yet — run:  zeronode.py --web-setup  (as the service's user). "
+                        "The node runs, but the web interface stays off.")
+    node._web_start()
+    print(f"ZeroNode {__version__} server running (home {ZERONODE_HOME}). Stop with Ctrl+C / systemctl stop zeronode.",
+          flush=True)
+    while not stop.is_set() and not ServerNode.restart_requested:
+        node.runtime.drain_ui_queue()
+        stop.wait(0.02)
+    node._web_stop()
+    time.sleep(0.3)
+    node.runtime.stop(timeout=5.0)
+    return 0
+
+
+def web_setup_cli(args: argparse.Namespace) -> int:
+    """--web-setup: password, who can reach the web interface, port — asked in the terminal."""
+    import getpass
+    settings = AppSettings(ZERONODE_HOME)
+    print(f"ZeroNode web interface — profile {ZERONODE_HOME}\n")
+    while True:
+        first = getpass.getpass("Password for the web interface (at least 10 characters): ")
+        if len(first) < 10:
+            print("  Too short.")
+            continue
+        if getpass.getpass("The same password again: ") != first:
+            print("  The two were different — again.")
+            continue
+        break
+    bind = args.web_bind
+    while bind not in ("local", "lan"):
+        answer = input("Reachable from other devices in your home network (HTTPS)? [Y/n]: ").strip().lower()
+        bind = "lan" if answer in ("", "y", "yes") else "local" if answer in ("n", "no") else None
+    port = int(args.web_port or 0)
+    while not 1024 <= port <= 65535:
+        answer = input(f"Port [{WEB_DEFAULT_PORT}]: ").strip() or str(WEB_DEFAULT_PORT)
+        port = int(answer) if answer.isdigit() else 0
+    settings.set("web_password", hash_web_password(first))
+    settings.set("web_bind", bind)
+    settings.set("web_port", port)
+    settings.set("web_ui", True)
+    print("\nSaved. Address: " + (" or ".join(f"https://{a}:{port}" for a in lan_addresses()) if bind == "lan"
+                                  else f"http://127.0.0.1:{port} (this computer only)"))
+    print("\n⚠ " + WEB_DISCLAIMER)
     return 0
 
 
@@ -27409,6 +28109,45 @@ def run_live_test(args: argparse.Namespace) -> int:
         if not connected("A", "B"):
             B.call("connect", **A.addr())
             wait(lambda: connected("A", "B") and connected("B", "A"), 20)
+
+        # 9d. The web interface: B uses ZeroNode from a browser — sign in, read a page, answer a question, chat.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            web_port = probe.getsockname()[1]
+        B.call("web_enable", password="live test web password", port=web_port)
+        import http.client as _http
+        jar: dict[str, str] = {}
+
+        def web(method: str, path: str, body: Any = None, csrf: str = "") -> tuple[int, Any]:
+            conn = _http.HTTPConnection("127.0.0.1", web_port, timeout=60)
+            hdrs = {"Host": f"127.0.0.1:{web_port}", "Content-Type": "application/json"}
+            if jar.get("c"):
+                hdrs["Cookie"] = jar["c"]
+            if csrf:
+                hdrs["X-ZN-CSRF"] = csrf
+            conn.request(method, path, body=None if body is None else json.dumps(body), headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            cookie = resp.getheader("Set-Cookie") or ""
+            if cookie.startswith("zn_s="):
+                jar["c"] = cookie.split(";")[0]
+            return resp.status, (json.loads(raw) if raw[:1] in (b"{", b"[") else raw)
+
+        up = wait(lambda: web("GET", "/")[0] == 200, 15)
+        refused = web("POST", "/api/login", {"password": "wrong"})[0] == 403
+        signed_in = web("POST", "/api/login", {"password": "live test web password"})[0] == 200
+        csrf_token = web("GET", "/api/session")[1].get("csrf", "") if signed_in else ""
+        step("web interface: starts, refuses a wrong password, signs in with the right one", bool(up and refused and csrf_token))
+        _st, view = web("GET", f"/view?iid=friend:{A.node_id}")
+        step("web interface: B's private chat with A shows in the browser", isinstance(view, bytes) and b"hi A, got it" in view)
+        _st, asked = web("POST", "/api/click", {"iid": "friends", "url": "p2p://friend/profile", "answers": []}, csrf_token)
+        _st, done = web("POST", "/api/click", {"iid": "friends", "url": "p2p://friend/profile", "answers": ["Browser Bob"]}, csrf_token)
+        step("web interface: a question the app asks is answered in the browser",
+             (asked.get("need") or {}).get("kind") == "text" and "Browser Bob" in str(done.get("logs")))
+        web("POST", "/api/send", {"iid": f"friend:{A.node_id}", "text": "sent from a browser"}, csrf_token)
+        step("web interface: a message typed in the browser reaches A", bool(wait(lambda: "sent from a browser" in texts("A", "B"), 20)))
+        step("web interface: changes need the page's token (no cross-site requests)",
+             web("POST", "/api/click", {"iid": "home", "url": "p2p://set/notify_sound/off"})[0] == 403)
 
         # 10. Websites stay up while their owner is offline — from visitors' verified copies — and
         #     copies upgrade to new versions. (A is connected to B; C is connected to B only.)
@@ -31419,6 +32158,33 @@ def run_selftest(args: argparse.Namespace) -> int:
               opened is not None and opened["from"] == author_id.node_id and got_post and relayed == [env["id"]]
               and len(gm_member.log(g_rec.group_id).posts("chat")) == 1 and GROUP_MAIL_RECIPIENTS >= 1)
 
+    # --- Web interface: passwords, who may connect; downloads folder ---
+    pw_hash = hash_web_password("a long enough password")
+    host_server = WebServer(None, "127.0.0.1", 1)  # type: ignore[arg-type]
+    lan_server = WebServer(None, "0.0.0.0", 1)  # type: ignore[arg-type]
+    hosts_ok = (host_server._host_ok("127.0.0.1:8765") and host_server._host_ok("localhost:8765")
+                and host_server._host_ok("[::1]:8765") and not host_server._host_ok("evil.example:8765")
+                and not host_server._host_ok("127.0.0.1.evil.example") and lan_server._host_ok("192.168.1.5:8765"))
+    from zeronode_parts.webui import check_web_password as _cwp
+    dl_root = Path(tempfile.mkdtemp(prefix="zn-dlmove-"))
+    try:
+        old_dir, new_dir = dl_root / "old", dl_root / "new"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        tm_stub = type("TM", (), {"_partial_paths": TransferManager.__dict__["_partial_paths"]})()
+        tm_stub.downloads_dir, tm_stub.old_download_dirs = new_dir, [old_dir]
+        (old_dir / ("ab" * 4 + "_movie.mkv.part.state")).write_text("{}", encoding="utf-8")
+        resumes_old = tm_stub._partial_paths("ab" * 32, "movie.mkv")[0].parent == old_dir
+        fresh_new = tm_stub._partial_paths("cd" * 32, "other.bin")[0].parent == new_dir
+    finally:
+        shutil.rmtree(dl_root, ignore_errors=True)
+    check("web interface: passwords are stored as scrypt hashes; on 'this computer only' foreign host names are "
+          "refused; a changed downloads folder still resumes downloads begun in the old one",
+          _cwp("a long enough password", pw_hash) and not _cwp("wrong password!!", pw_hash) and "a long" not in pw_hash
+          and hosts_ok and resumes_old and fresh_new and "port forwarding" in WEB_DISCLAIMER
+          and "install-server.sh" in SOURCE_RELEASE_FILES and DEFAULT_SETTINGS["web_ui"] is False
+          and DEFAULT_SETTINGS["web_bind"] == "local")
+
     # --- Updates spread fast; a critical release cuts off older clients until they update ---
     import types
     saved_floor = NETWORK_MIN_VERSION
@@ -32315,6 +33081,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "add --tor to run it through real Tor (slow).")
     parser.add_argument("--tor", dest="live_tor", action="store_true", help="--live-test: go through real Tor.")
     parser.add_argument("--headless-node", action="store_true", help=argparse.SUPPRESS)  # used by --live-test
+    parser.add_argument("--server", action="store_true",
+                        help="run without a window, always on, used through the web interface (see install-server.sh)")
+    parser.add_argument("--web-setup", action="store_true",
+                        help="set the web interface's password, who can reach it and its port (asks in the terminal)")
+    parser.add_argument("--web-bind", choices=("local", "lan"), help="--server: this computer only / the home network")
+    parser.add_argument("--web-port", type=int, help="--server: the web interface's port")
     parser.add_argument("--fuzz", type=int, nargs="?", const=3000, default=0, metavar="N",
                         help="throw N malformed messages at a local node's protocol handlers and report crashes")
     parser.add_argument("--fuzz-seed", type=int, default=0, help=argparse.SUPPRESS)
@@ -32575,7 +33347,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     gui_mode = not (args.selftest or args.release_keygen or args.release_sign or args.make_package or args.install_tor
-                    or args.live_test or args.headless_node or args.fuzz)
+                    or args.live_test or args.headless_node or args.fuzz or args.server or args.web_setup)
     # (--ui-smoke is GUI mode too: it needs Tk and the web view.)
     if gui_mode:
         code = ensure_tk(raw_argv)
@@ -32589,6 +33361,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return run_selftest(args)
     if args.fuzz:
         return run_fuzz(args)
+    if args.web_setup:
+        return web_setup_cli(args)
+    if args.server:
+        if not ensure_vault_unlocked(gui=False):
+            print("This profile has a password: put ZERONODE_PASSWORD=… in the service's environment file.", file=sys.stderr)
+            return 3
+        return run_server(args)
     if args.headless_node:
         if not ensure_vault_unlocked(gui=False):
             print("ZeroNode is locked: set ZERONODE_PASSWORD for this profile.", file=sys.stderr)

@@ -183,6 +183,30 @@ ZERONODE_HOME=~/.zn-b python3 zeronode.py --port 45001 --no-update-check
 
 Each instance runs its own Tor and gets its own onion address; connect B to A's bootstrap line.
 
+### Web interface and home server
+
+Any ZeroNode can be used from a browser: **Settings → Appearance & system → 🌐 Web interface** (off by default,
+always password-protected). *This computer only* serves `http://127.0.0.1:8765`; *home network* serves HTTPS with a
+certificate ZeroNode makes itself (the browser warns once — compare the fingerprint shown in the settings).
+
+**Always-on server (Debian 12/13, e.g. a Proxmox LXC container — no Docker):** unpack a release's
+`zeronode-source.zip` in the container and run
+
+```bash
+sudo ./install-server.sh          # installs or updates: system user, Python venv, Tor, systemd service
+sudo ./install-server.sh --web-setup   # change the web password / port / who can reach it
+sudo ./install-server.sh --uninstall   # remove the program (your data in /var/lib/zeronode stays)
+journalctl -u zeronode -f         # the log
+```
+
+The server is a full ZeroNode (`zeronode.py --server`): it holds sealed messages for friends, seeds your files, keeps
+your websites and groups reachable — link it as one of your devices (Settings → Identity → 📱 Your devices) so it
+acts as you. It installs signed updates by itself (2 of the 3 release keys) and restarts.
+
+> ⚠ **Never make the web interface reachable from the internet** — no port forwarding, no DMZ, no reverse proxy to
+> the outside. Away from home, use a VPN (WireGuard, Tailscale) or `ssh -L 8765:127.0.0.1:8765 you@server`.
+> ZeroNode itself needs **no** open ports: it reaches everyone through Tor.
+
 ### CLI options
 
 ```text

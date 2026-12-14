@@ -399,6 +399,28 @@ folder** — send the newest one to the developer. ZeroNode never sends anything
 fix. **📊 Data usage** shows what ZeroNode sent and received today, over the last 7 days, by feature and by peer
 (counted on your computer only).
 
+### Use ZeroNode from a browser (web interface)
+**Settings → Appearance & system → 🌐 Web interface → turn on** and choose a password (at least 10 characters).
+
+- **This computer only** (the default): open `http://127.0.0.1:8765` in a browser on the same computer.
+- **Devices in my home network**: other devices at home open `https://<this computer's address>:8765`. The browser
+  warns once about the certificate (ZeroNode made it itself) — check it shows the fingerprint from the settings.
+
+It shows the same pages and does the same things: chats (with a message bar and file sending — drop files on it),
+groups, notes, files, settings. When the app would ask something in a small window, the browser asks instead.
+Websites made with ZeroNode and the website editor still open only in the desktop app.
+
+> ⚠ **Never make it reachable from the internet** — don't forward its port on your router, no DMZ, no reverse proxy.
+> Away from home, connect to your home network with a VPN (WireGuard, Tailscale) or an SSH tunnel.
+
+### Run ZeroNode on a home server
+On a Debian 12/13 machine or container (for example a Proxmox LXC): download the release's `zeronode-source.zip`,
+unpack it and run `sudo ./install-server.sh`. It installs everything (no Docker), asks for the web interface's
+password and starts ZeroNode as a service that's always on. Then open the address it prints, and **link the server
+as one of your devices** (Settings → Identity → 📱 Your devices) — it keeps your messages, files, websites and groups
+reachable while your computers are off. `sudo ./install-server.sh --web-setup` changes the password later; signed
+updates install themselves.
+
 ### Settings worth knowing
 | Setting | What it does |
 |---|---|
@@ -414,6 +436,7 @@ fix. **📊 Data usage** shows what ZeroNode sent and received today, over the l
 | 💾 Full backup | Identity, friends, chats, groups, settings, websites and blogs in one encrypted file (⋯ menu or Settings → Your address). Restoring creates a separate identity |
 | 🌍 Language | Deutsch, Español, Français, Magyar for the window's navigation, toolbar, menu, input bar, page titles and the Home page |
 | Identities | Separate identities (keys, friends, chats) — e.g. one for a public site. Switching restarts ZeroNode |
+| 📂 Downloads folder | Where downloaded files are saved (Settings → Network). Files you downloaded before stay where they are |
 | ⬇⬆ Bandwidth / ⏯ | Download and upload limits; pause and resume every transfer |
 | 🎨 Theme & text size | Dark or light; page text 90–150 % |
 | 🗕 Keep running in the background / 🚀 Start with the computer | On by default: closing the window keeps ZeroNode running (tray icon on Windows, minimized to the taskbar elsewhere). Start it (in the background) when you log in |
