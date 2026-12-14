@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 8.1.0-alpha
 
 - **🌐 Web interface:** use ZeroNode from a browser — on the same computer or (HTTPS) from your home network; off by
   default, password-protected. Never forward its port to the internet.
