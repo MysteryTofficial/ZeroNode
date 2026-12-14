@@ -87,7 +87,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 import urllib.parse
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit
 
 # ---------------------------------------------------------------------------
 # Optional third-party imports — every one of them degrades gracefully so the
@@ -12031,6 +12031,7 @@ async def tor_https_get(
     timeout: float = 60.0,
     max_redirects: int = 5,
     on_chunk: Optional[Callable[[bytes, Optional[int]], None]] = None,
+    redirect_to: Optional[dict[str, str]] = None,
 ) -> tuple[int, bytes]:
     """
     Minimal HTTPS GET that runs *entirely inside Tor* (SOCKS5 with remote DNS,
@@ -12081,6 +12082,9 @@ async def tor_https_get(
 
             if status in (301, 302, 303, 307, 308) and response_headers.get("location"):
                 url = urljoin(url, response_headers["location"])
+                if redirect_to is not None:  # the caller only wants to know where it points
+                    redirect_to["location"] = url
+                    return status, b""
                 continue
 
             declared_text = response_headers.get("content-length", "")
@@ -12153,15 +12157,52 @@ async def fetch_latest_release(
     """
     if tor is None or not tor.available:
         raise RuntimeError("Tor is not available — update check skipped (it never runs over clearnet)")
-    status, body = await tor_https_get(
-        tor, UPDATE_CHECK_URL, headers={"Accept": "application/vnd.github+json"}, timeout=timeout
-    )
+    try:
+        status, body = await tor_https_get(
+            tor, UPDATE_CHECK_URL, headers={"Accept": "application/vnd.github+json"}, timeout=timeout
+        )
+    except (OSError, RuntimeError, asyncio.TimeoutError):
+        status, body = 0, b""
     if status == 404:
         return None
-    if status != 200:
+    if status == 200:
+        data = json.loads(body.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    # GitHub's API allows 60 requests per hour per IP — Tor users share exit IPs, so it often answers 403/429.
+    # The normal web page has no such limit: /releases/latest redirects to the newest release's tag, and release
+    # files have fixed addresses. (Everything downloaded is still checked against the release keys.)
+    release = await latest_release_from_web(tor, timeout)
+    if release is None and status not in (0, 403, 429):
         raise RuntimeError(f"HTTP {status}")
-    data = json.loads(body.decode("utf-8"))
-    return data if isinstance(data, dict) else None
+    return release
+
+
+def release_from_tag(tag: str, owner: str = "", repo: str = "") -> dict[str, Any]:
+    """A release description (like the API's) for *tag*: the files every ZeroNode release carries."""
+    owner, repo = owner or GITHUB_OWNER, repo or GITHUB_REPO
+    machine = _machine()
+    names = [RELEASE_ASSET_NAME, f"ZeroNode-{machine}.AppImage", f"ZeroNode-windows-{machine}.exe",
+             f"ZeroNode-linux-{machine}.tar.gz"]
+    names += [name + RELEASE_SIG_SUFFIX for name in names[:3]]
+    base = f"https://github.com/{owner}/{repo}/releases/download/{quote(tag)}/"
+    return {"tag_name": tag, "body": "", "html_url": f"https://github.com/{owner}/{repo}/releases/tag/{quote(tag)}",
+            "assets": [{"name": name, "browser_download_url": base + name, "size": 0} for name in names]}
+
+
+def tag_from_release_url(url: str) -> Optional[str]:
+    match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(url).path)  # (urlsplit keeps ";…" — urlparse drops it)
+    tag = unquote(match.group(1)) if match else ""
+    return tag if re.fullmatch(r"v?[0-9][0-9A-Za-z.+-]{0,40}", tag) else None
+
+
+async def latest_release_from_web(tor: "TorTransportManager", timeout: float = 60.0) -> Optional[dict[str, Any]]:
+    where: dict[str, str] = {}
+    status, _body = await tor_https_get(tor, RELEASES_PAGE.format(owner=GITHUB_OWNER, repo=GITHUB_REPO) + "/latest",
+                                        timeout=timeout, redirect_to=where, max_bytes=4 * 1024 * 1024)
+    if status == 404 or "location" not in where:
+        return None
+    tag = tag_from_release_url(where["location"])
+    return release_from_tag(tag) if tag else None
 
 
 async def download_and_verify_asset(
@@ -24151,10 +24192,37 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._post_log("ok", f"Latest published release: v{latest} (local: v{__version__})")
         if is_newer_version(latest, __version__):
             if getattr(self, "_update_offered", "") != latest:  # ask once per version, not every day
+                if not await self._release_ready(release):
+                    self._post_log("sys", f"v{latest} is published but not fully signed yet — ZeroNode checks again later.")
+                    return
                 self._update_offered = latest
                 self.runtime.post_to_ui(self._prompt_update, release)
         else:
             self._post_log("ok", "ZeroNode is up to date — no restart required.")
+
+    async def _release_ready(self, release: dict[str, Any]) -> bool:
+        """Is the file THIS installation would install signed by enough release keys (claimed — the real check is
+        on the file itself)? Between pushing a tag and the maintainer's signature, nobody is asked yet."""
+        if not release_keys_configured():
+            return True  # no keys built in: it's only announced anyway
+        target = app_update_target()
+        name = target[1] if target is not None else (RELEASE_ASSET_NAME if not FROZEN else "")
+        if not name:
+            return True  # macOS/folder app builds: just the link
+        assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
+        sig = assets.get(name + RELEASE_SIG_SUFFIX)
+        if sig is None:
+            return False
+        try:
+            status, body = await tor_https_get(self.tor, str(sig["browser_download_url"]), max_bytes=8192, timeout=120)
+        except (OSError, RuntimeError, asyncio.TimeoutError):
+            return False
+        if status != 200:
+            return False
+        keys = release_keys()
+        claimed = {line.split()[0].lower() for line in body.decode("ascii", "replace").splitlines()
+                   if len(line.split()) == 2 and line.split()[0].lower() in keys}
+        return len(claimed) >= release_threshold(keys)
 
     async def _update_loop(self) -> None:
         """Check at start and then once a day (ZeroNode often runs in the background for days)."""
@@ -29659,6 +29727,18 @@ def run_selftest(args: argparse.Namespace) -> int:
               f"{targets_ok} {swapped} {kept} {sig_ok} {env_ok} {waited}")
     finally:
         shutil.rmtree(app_root, ignore_errors=True)
+
+    web_release = release_from_tag("v8.0.1-alpha", "Owner", "Repo")
+    web_names = {a["name"] for a in web_release["assets"]}
+    check("update check without GitHub's API limit: the newest tag is read from the releases page redirect, and the "
+          "release files have fixed addresses",
+          tag_from_release_url("https://github.com/Owner/Repo/releases/tag/v8.0.1-alpha") == "v8.0.1-alpha"
+          and tag_from_release_url("https://github.com/Owner/Repo/releases") is None
+          and tag_from_release_url("https://github.com/O/R/releases/tag/v1.0;rm -rf") is None
+          and {RELEASE_ASSET_NAME, RELEASE_ASSET_NAME + RELEASE_SIG_SUFFIX, f"ZeroNode-{_machine()}.AppImage",
+               f"ZeroNode-windows-{_machine()}.exe.sig"} <= web_names
+          and all(a["browser_download_url"].startswith("https://github.com/Owner/Repo/releases/download/v8.0.1-alpha/")
+                  for a in web_release["assets"]))
 
     # --- Release keys: any 2 of 3 must sign (a stolen key alone can't publish; a lost one doesn't stop releases) ---
     saved_keys = (RELEASE_SIGNING_PUBKEYS, RELEASE_SIGNATURES_REQUIRED, RELEASE_SIGNING_PUBKEY)
