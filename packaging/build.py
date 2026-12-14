@@ -372,7 +372,22 @@ def test_artifact(artifact: Path, gui_test: bool, gui_target: "Path | None" = No
             # sometimes ended a GUI run with exit 127 and no message — not something ZeroNode itself does.
             target = gui_target or artifact
             log(f"UI smoke test of {target.name if gui_target is None else artifact.name + ' (its unpacked AppDir)'} …")
-            run([target, "--ui-smoke"], env=env_for("ui-smoke"))
+            # On CI's virtual screen (Xvfb) the packaged Linux app's window test sometimes crashes inside the native
+            # Tk/web-view libraries (the same test from source passes every time). A crash is retried, up to 3 times;
+            # a test FAILURE (exit 1: something in ZeroNode broke) is never retried, and 3 crashes still fail.
+            for attempt in range(1, 4):
+                cmd = [str(target), "--ui-smoke"]
+                log("$ " + " ".join(cmd) + (f"   (attempt {attempt}/3)" if attempt > 1 else ""))
+                code = subprocess.run(cmd, env=env_for(f"ui-smoke-{attempt}")).returncode
+                if code == 0:
+                    if attempt > 1:
+                        print(f"::warning::The UI smoke test crashed {attempt - 1} time(s) before it passed — "
+                              "the crash report (faulthandler) is in the log above.", flush=True)
+                    break
+                crashed = code < 0 or code in (127, 134, 139)  # a signal (SIGSEGV/SIGABRT), directly or via a shell
+                if not crashed or attempt == 3:
+                    raise subprocess.CalledProcessError(code, cmd)
+                log(f"The window test crashed (exit {code}) — trying again …")
     finally:
         app_log = test_home / "zeronode.log"  # the windowed .exe has no console: it logs here
         if app_log.is_file():
