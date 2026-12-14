@@ -11511,6 +11511,8 @@ def make_package(out: Path, log: Callable[[str], None]) -> Path:
     Tor bundle (with its license texts in tor-bundle/docs). Recipients unzip and
     run it — no separate Tor install. One package per OS/CPU.
     """
+    if FROZEN:
+        raise RuntimeError("--make-package works from the source version (zeronode.py), not from an app build")
     bundle = locate_tor_bundle()
     if bundle is None:
         raise RuntimeError("no Tor bundle found — run --install-tor first")
@@ -29644,7 +29646,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         check("problem reports: an unexpected error is saved locally with addresses, ids and folders masked "
               "(the same error twice in a row → one report)",
               first is not None and again is None and "ValueError" in text and fake_onion not in text
-              and secret_id not in text and str(Path.home()) not in text and len(crash_reports()) == 1, text[-300:])
+              and secret_id not in text and str(Path.home()) not in text and len(crash_reports()) == 1,
+              "" if "ValueError" in text else text[-300:])
     finally:
         globals()["ZERONODE_HOME"] = saved_crash_home
         shutil.rmtree(crash_home, ignore_errors=True)
@@ -29721,7 +29724,8 @@ def run_selftest(args: argparse.Namespace) -> int:
                                          "LD_LIBRARY_PATH": "/tmp/.mount/lib", "HOME": "/home/u"})
         env_ok = child.get("HOME") == "/home/u" and child.get("PYINSTALLER_RESET_ENVIRONMENT") == "1" and not any(
             k.startswith(("_PYI", "_MEI")) or k in ("APPDIR", "LD_LIBRARY_PATH") for k in child)
-        quick = subprocess.Popen([sys.executable, "-c", "pass"])
+        quick = subprocess.Popen(([sys.executable, "--help"] if FROZEN else [sys.executable, "-c", "pass"]),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # (in an app build: the app's help)
         quick.wait()
         waited = wait_for_process_exit(quick.pid, timeout=5) and not wait_for_process_exit(os.getpid(), timeout=0.3)
         check("app updates (AppImage / .exe): the right file per system; the new app is checked against the release "
@@ -29773,6 +29777,7 @@ def run_selftest(args: argparse.Namespace) -> int:
                          RELEASE_SIGNING_PUBKEY=saved_keys[2])
 
     # --- Portable zip: everything zeronode.py needs (its parts, docs, licenses) and the Tor bundle with its licenses ---
+    # (Made from the source version only — an app build has no zeronode.py to pack; it refuses with a clear message.)
     pkg_root = Path(tempfile.mkdtemp(prefix="zn-pkg-"))
     saved_locate = globals()["locate_tor_bundle"]
     try:
@@ -29780,13 +29785,21 @@ def run_selftest(args: argparse.Namespace) -> int:
         (fake_bundle / "docs").mkdir(parents=True)
         (fake_bundle / "docs" / "tor.txt").write_text("Tor license", encoding="utf-8")
         globals()["locate_tor_bundle"] = lambda *_a, **_k: fake_bundle
-        made = make_package(pkg_root / "ZeroNode.zip", lambda _m: None)
-        names = set(zipfile.ZipFile(made).namelist())
-        check("portable zip: contains zeronode.py with all of zeronode_parts/, the license files and Tor's licenses "
-              "(without the parts, the app couldn't start)",
-              {"ZeroNode/zeronode.py", "ZeroNode/zeronode_parts/qr.py", "ZeroNode/zeronode_parts/i18n.py",
-               "ZeroNode/LICENSE", "ZeroNode/tor-bundle/docs/tor.txt"} <= names
-              or not (Path(__file__).resolve().parent / "LICENSE").is_file(), str(sorted(names))[:300])
+        if FROZEN:
+            try:
+                make_package(pkg_root / "ZeroNode.zip", lambda _m: None)
+                refused = False
+            except RuntimeError:
+                refused = True
+            check("portable zip: an app build refuses with a clear message (it's made from the source version)", refused)
+        else:
+            made = make_package(pkg_root / "ZeroNode.zip", lambda _m: None)
+            names = set(zipfile.ZipFile(made).namelist())
+            check("portable zip: contains zeronode.py with all of zeronode_parts/, the license files and Tor's licenses "
+                  "(without the parts, the app couldn't start)",
+                  {"ZeroNode/zeronode.py", "ZeroNode/zeronode_parts/qr.py", "ZeroNode/zeronode_parts/i18n.py",
+                   "ZeroNode/LICENSE", "ZeroNode/tor-bundle/docs/tor.txt"} <= names
+                  or not (Path(__file__).resolve().parent / "LICENSE").is_file(), str(sorted(names))[:300])
     except RuntimeError as exc:
         check("portable zip: contains zeronode.py with all of zeronode_parts/, the license files and Tor's licenses",
               "manifest" in str(exc).lower(), str(exc))
