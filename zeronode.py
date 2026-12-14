@@ -224,15 +224,19 @@ MAX_INDEX_ITEMS = 1024          # cap on content ids tracked in the swarm index
 GROUP_HISTORY_BATCH_BYTES = 48 * 1024  # group history goes out in pieces that fit one encrypted frame
 
 # Where ZeroNode is published: the update check asks this repository's latest GitHub release (through Tor).
-# A fork must change these two lines (and RELEASE_SIGNING_PUBKEY) to its own repository and key.
+# A fork must change these two lines (and RELEASE_SIGNING_PUBKEYS) to its own repository and keys.
 GITHUB_OWNER = "MysteryTofficial"
 GITHUB_REPO = "ZeroNode"
 GITHUB_API_ROOT = "https://api.github.com"
 UPDATE_CHECK_URL = f"{GITHUB_API_ROOT}/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
-# Ed25519 public key (64 hex chars) of whoever publishes ZeroNode releases. Generate it
-# with --release-keygen and paste it here. Empty = updates are downloaded and
-# checksum-checked but never installed automatically.
-RELEASE_SIGNING_PUBKEY = ""
+# The project's release keys (Ed25519, 64 hex characters each) — made by `python packaging/release.py --setup`,
+# which writes them here. An update is installed only when at least RELEASE_SIGNATURES_REQUIRED of these keys signed
+# it: with 3 keys (your computer, GitHub Actions, a paper backup) and 2 required, a stolen key alone can't publish an
+# update, and a lost one doesn't stop you. A release signed by 2 keys can ship a new key list (rotation).
+# Empty = updates are announced but never installed automatically.
+RELEASE_SIGNING_PUBKEYS: tuple[str, ...] = ()
+RELEASE_SIGNATURES_REQUIRED = 2
+RELEASE_SIGNING_PUBKEY = ""  # (older single-key setting — still accepted, counts as one of the keys)
 RELEASE_ASSET_NAME = "zeronode-source.zip"   # zeronode.py + zeronode_parts/ (+ docs, LICENSE), signed as one file
 RELEASE_SIG_SUFFIX = ".sig"
 
@@ -1522,9 +1526,25 @@ def parse_version(text: str) -> tuple[int, ...]:
     return tuple(int(p) for p in parts[:4]) or (0,)
 
 
+_PRERELEASE_RANK = {"dev": 0, "alpha": 1, "a": 1, "beta": 2, "b": 2, "pre": 3, "rc": 3}
+
+
+def version_key(text: str) -> tuple[Any, ...]:
+    """Sortable version: 1.2.0-alpha < 1.2.0-alpha.2 < 1.2.0-beta < 1.2.0-rc1 < 1.2.0 < 1.2.1."""
+    raw = str(text or "").strip().lstrip("vV")
+    main, _, pre = raw.partition("-")
+    numbers = [int(n) for n in re.findall(r"\d+", main)[:4]]
+    numbers += [0] * (4 - len(numbers))
+    if not pre:
+        return (*numbers, 9, 0)  # a final release sorts after all its pre-releases
+    label = re.match(r"[A-Za-z]*", pre).group(0).lower()
+    count = re.search(r"\d+", pre)
+    return (*numbers, _PRERELEASE_RANK.get(label, 0), int(count.group(0)) if count else 0)
+
+
 def is_newer_version(remote: str, local: str) -> bool:
     """True when *remote* (e.g. GitHub tag 'v1.2.0') is newer than *local*."""
-    return parse_version(remote) > parse_version(local)
+    return version_key(remote) > version_key(local)
 
 
 def format_rate(bytes_per_second: float) -> str:
@@ -10623,18 +10643,142 @@ def sign_release(private_key: Any, data: bytes, version: str) -> str:
     return private_key.sign(release_message(version, data)).hex()
 
 
-def verify_release(data: bytes, version: str, signature_hex: str, pubkey_hex: str = "") -> bool:
-    """True only for a valid signature by the pinned release key over exactly this version+file."""
-    pubkey_hex = (pubkey_hex or RELEASE_SIGNING_PUBKEY).strip()
-    if not CRYPTO_AVAILABLE or not _is_hex(pubkey_hex, 64):
-        return False
+def release_keys() -> list[str]:
+    """The pinned release keys (valid, without duplicates)."""
+    keys: list[str] = []
+    for key in (*RELEASE_SIGNING_PUBKEYS, RELEASE_SIGNING_PUBKEY):
+        key = str(key).strip().lower()
+        if _is_hex(key, 64) and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def release_threshold(keys: Optional[list[str]] = None) -> int:
+    keys = release_keys() if keys is None else keys
+    return min(max(1, RELEASE_SIGNATURES_REQUIRED), len(keys)) if keys else 0
+
+
+def release_keys_configured() -> bool:
+    return release_threshold() > 0
+
+
+def release_signers(sha256_hex: str, version: str, signature_text: str, keys: list[str]) -> set[str]:
+    """Which of *keys* validly signed this version + file. A .sig file has one line per signer:
+    "<public key> <signature>" (a line with only a signature is tried against every key)."""
+    if not CRYPTO_AVAILABLE or not _is_hex(sha256_hex, 64):
+        return set()
+    message = b"ZeroNode-release-v1|" + version.encode("utf-8") + b"|" + sha256_hex.lower().encode("ascii")
+    signers: set[str] = set()
+    for line in str(signature_text).splitlines()[:16]:
+        parts = line.split()
+        if not parts or not _is_hex(parts[-1], 128):
+            continue
+        claimed = parts[0].lower() if len(parts) == 2 else None
+        for key in ([claimed] if claimed in keys else [] if claimed else keys):
+            if key in signers:
+                continue
+            try:
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(bytes.fromhex(parts[-1]), message)
+                signers.add(key)
+                break
+            except (InvalidSignature, ValueError):
+                continue
+    return signers
+
+
+def verify_release_digest(sha256_hex: str, version: str, signature_text: str, pubkey_hex: str = "") -> bool:
+    """Enough of the pinned release keys signed this version + file (only its SHA-256 is needed, so a big app can be
+    checked while it streams to disk). With *pubkey_hex*: that one key's signature is enough (tests, tools)."""
+    keys = [pubkey_hex.strip().lower()] if pubkey_hex else release_keys()
+    need = 1 if pubkey_hex else release_threshold(keys)
+    return need > 0 and len(release_signers(sha256_hex, version, signature_text, keys)) >= need
+
+
+def sign_release_line(private_key: Any, data: bytes, version: str) -> str:
+    """One line of a .sig file: "<public key> <signature>"."""
+    public = private_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    return f"{public} {sign_release(private_key, data, version)}"
+
+
+def _machine() -> str:
+    machine = platform.machine().lower()
+    return {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(machine, machine)
+
+
+def app_update_target(frozen: Optional[bool] = None, environ: Optional[dict[str, str]] = None,
+                      system: Optional[str] = None, executable: Optional[str] = None) -> Optional[tuple[Path, str]]:
+    """For the app builds that can update themselves: (the file to replace, its release asset name).
+    AppImage: the .AppImage file itself ($APPIMAGE). Windows: the .exe. Anything else (the .py version, the Linux
+    folder build, macOS): None — those update differently or just get the download link."""
+    frozen = FROZEN if frozen is None else frozen
+    environ = dict(os.environ) if environ is None else environ
+    system = sys.platform if system is None else system
+    executable = sys.executable if executable is None else executable
+    if not frozen:
+        return None
+    if system.startswith("linux") and environ.get("APPIMAGE"):
+        return Path(environ["APPIMAGE"]), f"ZeroNode-{_machine()}.AppImage"
+    if system == "win32" and executable.lower().endswith(".exe"):
+        return Path(executable), f"ZeroNode-windows-{_machine()}.exe"
+    return None
+
+
+def install_app_update(staged: Path, target: Path) -> Path:
+    """Put a verified new app file in place of the running one. Windows can't overwrite a running .exe but can
+    rename it: the old one becomes <name>.old (deleted at the next start). If anything fails, the old one stays."""
+    old = target.with_name(target.name + ".old")
+    with contextlib.suppress(FileNotFoundError):
+        old.unlink()
+    if os.name != "nt":
+        os.chmod(staged, 0o755)
+    os.replace(target, old)
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex)).verify(
-            bytes.fromhex(signature_hex.strip()), release_message(version, data)
-        )
-        return True
-    except (InvalidSignature, ValueError):
-        return False
+        os.replace(staged, target)
+    except OSError:
+        os.replace(old, target)  # put the running version back
+        raise
+    return old
+
+
+def clean_child_environment(environ: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """The environment for starting the NEW app version: without the old one's packaging variables (PyInstaller's
+    _PYI*/_MEI*, the AppImage's mount paths) — otherwise the new version could run from the old one's files."""
+    env = dict(os.environ if environ is None else environ)
+    for key in list(env):
+        if key.startswith(("_PYI", "_MEI")) or key in ("APPDIR", "APPIMAGE", "ARGV0", "OWD", "PYTHONHOME", "PYTHONPATH",
+                                                        "TCL_LIBRARY", "TK_LIBRARY", "LD_LIBRARY_PATH", "PYINSTALLER_RESET_ENVIRONMENT"):
+            env.pop(key, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # PyInstaller ≥ 6.9: start fresh, don't reuse the parent's unpacked files
+    return env
+
+
+def wait_for_process_exit(pid: int, timeout: float = 30.0) -> bool:
+    """Wait until the previous ZeroNode (that started this one after an update) has quit. True when it's gone."""
+    deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+        if not handle:
+            return True
+        try:
+            return kernel32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
+        finally:
+            kernel32.CloseHandle(handle)
+    while time.monotonic() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+def verify_release(data: bytes, version: str, signature_hex: str, pubkey_hex: str = "") -> bool:
+    """True only when enough pinned release keys (or *pubkey_hex*) signed exactly this version+file."""
+    return verify_release_digest(hashlib.sha256(data).hexdigest(), version, signature_hex, pubkey_hex)
 
 
 def release_version_of(data: bytes) -> Optional[str]:
@@ -10747,7 +10891,8 @@ def release_cli(args: argparse.Namespace) -> int:
             os.chmod(path, 0o600)
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
         print(f"Release key written to {path} — keep it offline and backed up.")
-        print(f'Set this in zeronode.py:  RELEASE_SIGNING_PUBKEY = "{public}"')
+        print(f'Add it to RELEASE_SIGNING_PUBKEYS in zeronode.py:  "{public}"')
+        print("(Easier: `python packaging/release.py --setup` makes all three keys and fills that in for you.)")
         return 0
     target = Path(args.release_sign).expanduser()
     if not args.release_key:
@@ -10763,9 +10908,10 @@ def release_cli(args: argparse.Namespace) -> int:
     if b"ENCRYPTED" in pem:
         password = getpass.getpass("Release key password: ").encode()
     key = serialization.load_pem_private_key(pem, password=password)
-    signature = sign_release(key, data, version)
     sig_path = target.with_name(target.name + RELEASE_SIG_SUFFIX)
-    sig_path.write_text(signature + "\n", encoding="ascii")
+    lines = sig_path.read_text(encoding="ascii").splitlines() if sig_path.is_file() else []
+    lines.append(sign_release_line(key, data, version))  # adds to signatures already there (e.g. from CI)
+    sig_path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="ascii")
     print(f"Signed {target.name} v{version} -> {sig_path}. Upload both files to the GitHub release (tag v{version}).")
     return 0
 
@@ -15776,7 +15922,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.runtime.submit(self._network_task())
         self.runtime.submit(self._transfer_maintenance_task())
         if not getattr(args, "no_update_check", False):
-            self.runtime.submit(self._update_check_task())
+            self.runtime.submit(self._update_loop())
 
         # Land on Home.
         self.tree.selection_set(HOME_PAGE)
@@ -24000,13 +24146,36 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         latest = str(release.get("tag_name", "")).lstrip("v")
         self._post_log("ok", f"Latest published release: v{latest} (local: v{__version__})")
         if is_newer_version(latest, __version__):
-            self.runtime.post_to_ui(self._prompt_update, release)
+            if getattr(self, "_update_offered", "") != latest:  # ask once per version, not every day
+                self._update_offered = latest
+                self.runtime.post_to_ui(self._prompt_update, release)
         else:
             self._post_log("ok", "ZeroNode is up to date — no restart required.")
+
+    async def _update_loop(self) -> None:
+        """Check at start and then once a day (ZeroNode often runs in the background for days)."""
+        while True:
+            await self._update_check_task()
+            await asyncio.sleep(24 * 3600)
 
     def _prompt_update(self, release: dict[str, Any]) -> None:
         """Show the retro dark update modal on the Tk thread."""
         latest = str(release.get("tag_name", "")).lstrip("v")
+        target = app_update_target()
+        assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
+        if target is not None and release_keys_configured() and target[1] in assets \
+                and target[1] + RELEASE_SIG_SUFFIX in assets and os.access(target[0].parent, os.W_OK):
+            dialog = UpdateDialog(self, __version__, latest)
+            self.wait_window(dialog)
+            if dialog.result != "apply":
+                self.log("sys", "Update postponed — ZeroNode keeps running the current version.")
+                return
+            asset, sig = assets[target[1]], assets[target[1] + RELEASE_SIG_SUFFIX]
+            self.log("sys", f"Downloading ZeroNode v{latest} through Tor ({format_bytes(int(asset.get('size') or 0))}) "
+                            "— you can keep using ZeroNode meanwhile.")
+            self.runtime.submit(self._app_update_task(latest, str(asset["browser_download_url"]),
+                                                      str(sig["browser_download_url"]), target[0]))
+            return
         if FROZEN:
             page = RELEASES_PAGE.format(owner=GITHUB_OWNER, repo=GITHUB_REPO)
             self._copy_to_clipboard(page)
@@ -24015,7 +24184,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return
         dialog = UpdateDialog(self, __version__, latest)
         self.wait_window(dialog)
-        if dialog.result == "apply" and _is_hex(RELEASE_SIGNING_PUBKEY, 64):
+        if dialog.result == "apply" and release_keys_configured():
             assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
             code, sig = assets.get(RELEASE_ASSET_NAME), assets.get(RELEASE_ASSET_NAME + RELEASE_SIG_SUFFIX)
             if code is None or sig is None:
@@ -24033,6 +24202,74 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.runtime.submit(self._download_update_task(asset, str(release.get("body") or "")))
         else:
             self.log("sys", "Update postponed — ZeroNode keeps running the current version.")
+
+    async def _app_update_task(self, version: str, asset_url: str, sig_url: str, target: Path) -> None:
+        """AppImage / .exe: stream the new app to disk through Tor, check the signature, then offer the restart."""
+        staged = target.with_name(target.name + ".download")
+        digest = hashlib.sha256()
+        progress = {"last": 0.0}
+        try:
+            sig_status, sig = await tor_https_get(self.tor, sig_url, max_bytes=4096, timeout=120)
+            if sig_status != 200:
+                raise RuntimeError(f"the signature file answered HTTP {sig_status}")
+            with staged.open("wb") as handle:
+                def _chunk(chunk: bytes, total: Optional[int]) -> None:
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    if total and time.monotonic() - progress["last"] > 10:
+                        progress["last"] = time.monotonic()
+                        self._post_log("muted", f"Update download: {handle.tell() * 100 // total}% "
+                                                f"({format_bytes(handle.tell())} of {format_bytes(total)})")
+
+                status, _body = await tor_https_get(self.tor, asset_url, max_bytes=UPDATE_HTTP_MAX_ASSET, timeout=900,
+                                                    on_chunk=_chunk)
+            if status != 200:
+                raise RuntimeError(f"the download answered HTTP {status}")
+        except Exception as exc:  # noqa: BLE001 - network: try again next start
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            self._post_log("err", f"Update download failed: {exc} — ZeroNode tries again at the next start.")
+            return
+        if not is_newer_version(version, __version__) or not verify_release_digest(
+                digest.hexdigest(), version, sig.decode("ascii", "replace")):
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            self._post_log("err", "Update REJECTED: its signature doesn't match the release key built into ZeroNode "
+                                  "(or it isn't newer). Nothing was changed.")
+            return
+        try:
+            await asyncio.to_thread(install_app_update, staged, target)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            self._post_log("err", f"Couldn't install the update ({exc}) — download it from "
+                                  f"{RELEASES_PAGE.format(owner=GITHUB_OWNER, repo=GITHUB_REPO)}")
+            return
+        self._post_log("ok", f"✔ ZeroNode v{version} is installed (signature verified).")
+        self.runtime.post_to_ui(self._offer_restart, version, target)
+
+    def _offer_restart(self, version: str, target: Path) -> None:
+        from tkinter import messagebox
+        if messagebox.askyesno("Update installed", f"ZeroNode v{version} is installed. Restart now to use it?\n\n"
+                               "(Otherwise it starts the next time you open ZeroNode.)", parent=self):
+            self._restart_into(target)
+        else:
+            self.log("sys", f"v{version} starts the next time you open ZeroNode.")
+
+    def _restart_into(self, target: Path) -> None:
+        """Start the new version, then quit; the new one waits until this one is gone (it takes over the profile)."""
+        env = clean_child_environment()
+        env["ZERONODE_WAIT_PID"] = str(os.getpid())
+        try:
+            if os.name == "nt":
+                subprocess.Popen([str(target)], env=env, close_fds=True,
+                                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            else:
+                subprocess.Popen([str(target)], env=env, close_fds=True, start_new_session=True)
+        except OSError as exc:
+            self.log("err", f"Couldn't start the new version ({exc}) — please open ZeroNode again yourself.")
+            return
+        self._on_close()
 
     async def _signed_update_task(self, version: str, code_url: str, sig_url: str) -> None:
         try:
@@ -25857,7 +26094,12 @@ def run_selftest(args: argparse.Namespace) -> int:
           f"crypto: {'available' if CRYPTO_AVAILABLE else 'missing'}")
 
     # 1) Semantic version comparison.
-    check("semver compare", is_newer_version("v9.9.9", __version__) and not is_newer_version("v" + __version__, __version__))
+    check("semver compare: newer versions are offered — a final release after its alpha/beta/rc too; never older ones",
+          is_newer_version("v9.9.9", __version__) and not is_newer_version("v" + __version__, __version__)
+          and is_newer_version("v8.0.0", "8.0.0-alpha") and is_newer_version("8.0.0-beta", "8.0.0-alpha")
+          and is_newer_version("8.0.0-rc1", "8.0.0-beta.3") and is_newer_version("8.0.0-alpha.2", "8.0.0-alpha")
+          and is_newer_version("8.0.1-alpha", "8.0.0") and not is_newer_version("8.0.0-alpha", "8.0.0")
+          and not is_newer_version("v7.9.9", "8.0.0-alpha") and is_newer_version("8.10.0", "8.9.0"))
 
     # 2) Deterministic global swarm addressing.
     swarm = derive_global_swarm_id()
@@ -29370,6 +29612,78 @@ def run_selftest(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(rel_root, ignore_errors=True)
 
+    # --- Updates for the AppImage / .exe: the right file, a verified swap that can't leave you without an app ---
+    app_root = Path(tempfile.mkdtemp(prefix="zn-appupdate-"))
+    try:
+        machine = _machine()
+        image = app_root / "ZeroNode.AppImage"
+        targets_ok = (
+            app_update_target(frozen=True, environ={"APPIMAGE": str(image)}, system="linux") == (image, f"ZeroNode-{machine}.AppImage")
+            and app_update_target(frozen=True, environ={}, system="win32", executable=r"C:\Apps\ZeroNode.exe")
+            == (Path(r"C:\Apps\ZeroNode.exe"), f"ZeroNode-windows-{machine}.exe")
+            and app_update_target(frozen=True, environ={}, system="linux") is None  # the folder build: link only
+            and app_update_target(frozen=False) is None)                            # the .py version: source updates
+        image.write_bytes(b"old app")
+        staged = app_root / "ZeroNode.AppImage.download"
+        staged.write_bytes(b"new app")
+        old = install_app_update(staged, image)
+        swapped = image.read_bytes() == b"new app" and old.read_bytes() == b"old app" and not staged.exists()
+        missing = app_root / "nothing.download"
+        try:
+            install_app_update(missing, image)
+            kept = False
+        except OSError:
+            kept = image.read_bytes() == b"new app"  # a failed swap puts the running version back
+        app_key = Ed25519PrivateKey.generate()
+        app_pub = app_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+        app_sig = sign_release(app_key, b"new app", "9.0.0")
+        digest = hashlib.sha256(b"new app").hexdigest()
+        sig_ok = (verify_release_digest(digest, "9.0.0", app_sig, app_pub)
+                  and not verify_release_digest(digest, "9.0.1", app_sig, app_pub)
+                  and not verify_release_digest(hashlib.sha256(b"evil").hexdigest(), "9.0.0", app_sig, app_pub))
+        child = clean_child_environment({"_PYI_APPLICATION_HOME_DIR": "x", "_MEIPASS2": "y", "APPDIR": "/tmp/.mount",
+                                         "LD_LIBRARY_PATH": "/tmp/.mount/lib", "HOME": "/home/u"})
+        env_ok = child.get("HOME") == "/home/u" and child.get("PYINSTALLER_RESET_ENVIRONMENT") == "1" and not any(
+            k.startswith(("_PYI", "_MEI")) or k in ("APPDIR", "LD_LIBRARY_PATH") for k in child)
+        quick = subprocess.Popen([sys.executable, "-c", "pass"])
+        quick.wait()
+        waited = wait_for_process_exit(quick.pid, timeout=5) and not wait_for_process_exit(os.getpid(), timeout=0.3)
+        check("app updates (AppImage / .exe): the right file per system; the new app is checked against the release "
+              "key while streamed; the swap keeps the old one (and puts it back if anything fails); the new version "
+              "starts clean and waits for the old one to quit",
+              targets_ok and swapped and kept and sig_ok and env_ok and waited,
+              f"{targets_ok} {swapped} {kept} {sig_ok} {env_ok} {waited}")
+    finally:
+        shutil.rmtree(app_root, ignore_errors=True)
+
+    # --- Release keys: any 2 of 3 must sign (a stolen key alone can't publish; a lost one doesn't stop releases) ---
+    saved_keys = (RELEASE_SIGNING_PUBKEYS, RELEASE_SIGNATURES_REQUIRED, RELEASE_SIGNING_PUBKEY)
+    try:
+        trio = [Ed25519PrivateKey.generate() for _ in range(3)]
+        outsider = Ed25519PrivateKey.generate()
+        pubs = tuple(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex() for k in trio)
+        globals().update(RELEASE_SIGNING_PUBKEYS=pubs, RELEASE_SIGNATURES_REQUIRED=2, RELEASE_SIGNING_PUBKEY="")
+        blob = b"the new app"
+        line = [sign_release_line(k, blob, "9.1.0") for k in trio]
+        stolen = sign_release_line(outsider, blob, "9.1.0")
+        threshold_ok = (
+            release_threshold() == 2 and release_keys_configured()
+            and not verify_release(blob, "9.1.0", line[0])                       # one key: not enough
+            and not verify_release(blob, "9.1.0", line[0] + "\n" + line[0])      # the same key twice: still one
+            and not verify_release(blob, "9.1.0", line[1] + "\n" + stolen)       # a key that isn't pinned: ignored
+            and verify_release(blob, "9.1.0", line[0] + "\n" + line[1])          # laptop + CI
+            and verify_release(blob, "9.1.0", line[1] + "\n" + line[2])          # CI + paper (laptop lost)
+            and not verify_release(blob + b"!", "9.1.0", line[0] + "\n" + line[1])
+            and not verify_release(blob, "9.1.1", line[0] + "\n" + line[1]))
+        globals().update(RELEASE_SIGNING_PUBKEYS=(), RELEASE_SIGNING_PUBKEY=pubs[0])  # an older single-key setup
+        legacy_ok = verify_release(blob, "9.1.0", sign_release(trio[0], blob, "9.1.0")) and release_threshold() == 1
+        check("release keys: an update needs 2 of the 3 pinned keys — one key (stolen or twice) or an unknown key isn't "
+              "enough, any two are (so a lost key doesn't stop releases); a single-key setup still works",
+              threshold_ok and legacy_ok, f"{threshold_ok} {legacy_ok}")
+    finally:
+        globals().update(RELEASE_SIGNING_PUBKEYS=saved_keys[0], RELEASE_SIGNATURES_REQUIRED=saved_keys[1],
+                         RELEASE_SIGNING_PUBKEY=saved_keys[2])
+
     # --- Portable zip: everything zeronode.py needs (its parts, docs, licenses) and the Tor bundle with its licenses ---
     pkg_root = Path(tempfile.mkdtemp(prefix="zn-pkg-"))
     saved_locate = globals()["locate_tor_bundle"]
@@ -30386,9 +30700,22 @@ def _utf8_output() -> None:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _after_app_update() -> None:
+    """Started by an older version that just updated itself: let it quit first, then tidy up its old file."""
+    pid = os.environ.pop("ZERONODE_WAIT_PID", "")
+    if pid.isdigit():
+        wait_for_process_exit(int(pid), timeout=30.0)
+    target = app_update_target()
+    if target is not None:
+        for leftover in (target[0].with_name(target[0].name + ".old"), target[0].with_name(target[0].name + ".download")):
+            with contextlib.suppress(OSError):
+                leftover.unlink()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     _log_to_file_if_no_console()
     _utf8_output()
+    _after_app_update()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_arg_parser().parse_args(raw_argv)
     if args.allow_clearnet:

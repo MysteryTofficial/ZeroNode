@@ -290,24 +290,53 @@ Single process: a Tk main thread and an asyncio runtime on a background thread (
 
 ## Releases & updates
 
-**For users:** ZeroNode checks this repository's latest GitHub release **through Tor** at start.
-- *Running from source:* it downloads `zeronode-source.zip` + `zeronode-source.zip.sig` through Tor, checks the
-  Ed25519 signature against the release key pinned in `zeronode.py`, refuses anything that isn't newer, checks
-  every file in the package (allowed names only, Python files must compile), asks you, and installs it — the
-  previous version is kept in `.zeronode-backup/`.
-- *App builds (`.exe` / AppImage):* ZeroNode tells you a new version exists and copies the releases link.
+**For users:** ZeroNode checks this repository's latest GitHub release **through Tor** at start and then once a
+day, and asks before installing anything. Every update must be signed with the release key pinned in
+`zeronode.py` (`RELEASE_SIGNING_PUBKEY`) and be newer than the running version — otherwise it's refused.
+- *AppImage / Windows `.exe`:* the new app is streamed to disk through Tor, its signature checked, and it replaces
+  the app file (the `.exe` is renamed to `.old` first, because Windows can't overwrite a running program). Restart
+  now or next time. If the app's folder isn't writable, ZeroNode shows the download link instead.
+- *Running from source:* `zeronode-source.zip` (zeronode.py + zeronode_parts/ + docs) is checked file by file and
+  installed; the previous version is kept in `.zeronode-backup/`.
 
-**For the maintainer** (one-time setup, then each release):
+**Release keys — 2 of 3.** An update is installed only when **two** of the three keys pinned in `zeronode.py`
+(`RELEASE_SIGNING_PUBKEYS`) signed it: a key on your computer, one in GitHub Actions, and one on paper. A stolen
+key alone can't publish an update; a lost key doesn't stop you.
+
+**For the maintainer — once:**
 
 ```bash
-python3 zeronode.py --release-keygen ~/zeronode-release.pem    # once — keep this file OFF GitHub, backed up
-# paste the printed public key into RELEASE_SIGNING_PUBKEY in zeronode.py (and commit that)
-# each release: bump __version__, add a CHANGELOG.md entry, commit, then
-python packaging/build.py --all --with-tor --test              # the apps (optional; CI builds them too)
-python packaging/release.py --key ~/zeronode-release.pem       # dist/release/: zeronode-source.zip + .sig + SHA256SUMS.txt
-git tag v8.0.1 && git push origin main v8.0.1                  # CI builds the apps and attaches them to the release
-gh release upload v8.0.1 dist/release/*                        # add the signed source package to the same release
+python packaging/release.py --setup        # makes the three keys, writes the public keys into zeronode.py
+#  - laptop key: ~/zeronode-release.pem (password-protected) — back it up
+#  - CI key:     add it on GitHub → Settings → Secrets and variables → Actions → New repository secret,
+#                name ZERONODE_RELEASE_KEY
+#  - paper key:  write it down, keep the paper safe (never store it on a computer)
+git commit -am "Release keys" && git push
+sudo dnf install gh && gh auth login       # the release script uses the GitHub CLI
 ```
+
+**Each release:**
+
+```bash
+# 1. bump __version__ in zeronode.py (e.g. "8.0.1"), add a CHANGELOG.md entry, commit
+git tag v8.0.1 && git push origin main v8.0.1
+# 2. GitHub Actions builds + tests the .exe and AppImage, makes zeronode-source.zip, signs everything with the
+#    CI key and attaches it all to the release (1 of 2 signatures). When that run is green:
+python packaging/release.py --key ~/zeronode-release.pem --release v8.0.1
+# 3. checks the source package on GitHub is byte-for-byte your code, adds your signature (2 of 2), uploads it
+```
+
+Every ZeroNode then offers the update within a day. Until step 3, a release has only one signature, so nobody is
+offered it — pushing the tag first is safe.
+
+**A key is lost or stolen:** replace just that one — the other two keep working:
+
+```bash
+python packaging/release.py --rotate laptop     # or: ci, paper
+# commit, then release as usual signed by the two OTHER keys (laptop lost: --paper instead of --key)
+```
+
+Installed apps trust the new key once they have that release, and the old key becomes worthless.
 
 ### App builds (`.exe` / AppImage)
 
@@ -339,8 +368,7 @@ python packaging/build.py --all --with-tor --test        # both
 Differences from the `.py` version:
 - **Tor updates** go to `~/.zeronode/tor-bundle`, since the app itself is read-only. The newest Tor
   wins automatically.
-- **App updates** aren't installed in place: ZeroNode tells you a new version exists and copies the
-  releases link.
+- **App updates** install themselves (signed, through Tor) — see [Releases & updates](#releases--updates).
 - **Output:** the Windows app has no console, so it writes `~/.zeronode/zeronode.log`.
 - **Not code-signed:** Windows SmartScreen warns on first start. Signing needs a paid certificate.
 

@@ -16,8 +16,9 @@ Only the latest release gets security fixes. The built-in updater checks for new
 
 ## Verifying releases
 
-- Every source release (`zeronode-source.zip`) is signed with the project's Ed25519 release key. The public key
-  is pinned in `zeronode.py` (`RELEASE_SIGNING_PUBKEY`), and the app refuses updates that aren't signed with it.
+- Every release file — `zeronode-source.zip`, the AppImage and the `.exe` — is signed with the project's Ed25519
+  release key (`<file>.sig`). The public key is pinned in `zeronode.py` (`RELEASE_SIGNING_PUBKEY`), and the app
+  refuses updates that aren't signed with it or aren't newer.
 - `SHA256SUMS.txt` in each release lists the checksums of all files.
 - The app builds (`.exe` / AppImage) are built by GitHub Actions from the tagged source (see
   `.github/workflows/build.yml`).
