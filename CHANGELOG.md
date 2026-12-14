@@ -1,5 +1,14 @@
 # Changelog
 
+## 8.0.1-alpha
+
+- Fix: the Linux app couldn't make HTTPS connections on distributions other than Ubuntu (e.g. Fedora), so it
+  couldn't check for updates. **8.0.0-alpha can't update itself — please download this version once by hand.**
+  From this version on, updates install themselves (signed by 2 of the 3 release keys, downloaded through Tor).
+- The update check works even when GitHub's API limit is reached (common over Tor), and nobody is offered a
+  release before it is fully signed.
+- Windows build: Tor's signature is checked with ZeroNode's built-in checker (Git's gpg failed there).
+
 ## 8.0.0-alpha — first public release
 
 - Tor-only private messenger, file sharing, private groups (chat, forum, files, roles, bans, key rotation,

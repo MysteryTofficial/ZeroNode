@@ -156,7 +156,7 @@ except (Exception, SystemExit) as _tkweb_err:  # pragma: no cover - env dependen
 # Application constants
 # ---------------------------------------------------------------------------
 
-__version__ = "8.0.0-alpha"
+__version__ = "8.0.1-alpha"
 
 APP_NAME = "ZeroNode"
 APP_TITLE = f"{APP_NAME} — v{__version__}"
