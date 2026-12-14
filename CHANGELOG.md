@@ -1,6 +1,6 @@
 # Changelog
 
-## 8.0.1-alpha
+## 8.0.2-alpha
 
 - Fix: the Linux app couldn't make HTTPS connections on distributions other than Ubuntu (e.g. Fedora), so it
   couldn't check for updates. **8.0.0-alpha can't update itself — please download this version once by hand.**
