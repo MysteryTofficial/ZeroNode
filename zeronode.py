@@ -244,6 +244,16 @@ RELEASE_SIGNATURES_REQUIRED = 2
 RELEASE_SIGNING_PUBKEY = ""  # (older single-key setting — still accepted, counts as one of the keys)
 RELEASE_ASSET_NAME = "zeronode-source.zip"   # zeronode.py + zeronode_parts/ (+ docs, LICENSE), signed as one file
 RELEASE_SIG_SUFFIX = ".sig"
+# How updates reach everyone fast:
+#  - every node checks GitHub (through Tor) at start and every ~6 hours;
+#  - peers tell each other their version when they connect: seeing a NEWER version on a peer makes a node check
+#    right away (at most every 30 minutes) — so a release spreads through the network within minutes;
+#  - a CRITICAL release sets NETWORK_MIN_VERSION (`release.py --bump X --critical`): nodes running it stop exchanging
+#    data with older clients and tell them "update required"; those install the signed update without asking.
+# Empty = no minimum. Never higher than __version__ (the self-test checks).
+NETWORK_MIN_VERSION = ""
+UPDATE_CHECK_INTERVAL_S = 6 * 3600
+UPDATE_HINT_MIN_INTERVAL_S = 30 * 60
 
 # Local state directory (node identity lives here, chmod 0600).
 ZERONODE_HOME = Path(os.environ.get("ZERONODE_HOME", str(Path.home() / ".zeronode")))
@@ -1550,6 +1560,13 @@ def version_key(text: str) -> tuple[Any, ...]:
 def is_newer_version(remote: str, local: str) -> bool:
     """True when *remote* (e.g. GitHub tag 'v1.2.0') is newer than *local*."""
     return version_key(remote) > version_key(local)
+
+
+def below_network_minimum(version: str, minimum: Optional[str] = None) -> bool:
+    """Is a client of *version* too old for the network (NETWORK_MIN_VERSION, or *minimum*)? An unknown version
+    isn't judged — only a peer that says it runs an older one."""
+    minimum = NETWORK_MIN_VERSION if minimum is None else minimum
+    return bool(minimum) and bool(re.search(r"\d", version or "")) and version_key(version) < version_key(minimum)
 
 
 def format_rate(bytes_per_second: float) -> str:
@@ -15825,6 +15842,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.friends = FriendsManager(ZERONODE_HOME)
         self._media_requested: dict[str, float] = {}  # group media searches (content id -> when)
         self._peer_info: dict[str, dict[str, Any]] = {}  # node id -> version/features it told us
+        self._outdated_peers: dict[str, str] = {}  # node id -> its version, below NETWORK_MIN_VERSION: no data exchanged
+        self._required_min = ""  # a minimum version peers told us we're below (we install the update without asking)
+        self._update_checked_at = -1e9  # time.monotonic() of the last update check (peer hints are rate-limited)
+        self._update_checking = False
         self._dm_sent_at: dict[str, float] = {}           # message id -> last send (re-send if unconfirmed)
         self._pending_friend_addrs: dict[str, str] = {}   # "host:port" -> name: send a friend request on connect
         self.settings = AppSettings(ZERONODE_HOME)
@@ -16013,7 +16034,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         # Core tasks: listener + Tor + optional updater + optional handshake.
         self.runtime.submit(self._network_task())
         self.runtime.submit(self._transfer_maintenance_task())
-        if not getattr(args, "no_update_check", False):
+        self._updates_enabled = not getattr(args, "no_update_check", False)
+        if self._updates_enabled:
             self.runtime.submit(self._update_loop())
 
         # Land on Home.
@@ -17539,7 +17561,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     # ------------------------------------------------------------------
     SOCIAL_TYPES = ("friend_request", "friend_accept", "friend_remove", "friend_ack", "dm", "dm_ack", "node_info",
                     "dm_settings", "mail_deposit", "mail_held", "mail", "mail_ack", "dm_op", "dm_op_ack", "friend_intro",
-                    "typing", "dm_read")
+                    "typing", "dm_read", "update_required")
 
     def _handle_social(self, message: dict[str, Any], peer: PeerRecord) -> bool:
         """Friend requests and private messages (asyncio thread). Returns True if consumed."""
@@ -17555,15 +17577,21 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return True
         if kind == "node_info":
             features = message.get("features")
+            version = clean_display_name(message.get("version", ""))[:32]
             self._peer_info[nid] = {
-                "version": clean_display_name(message.get("version", ""))[:32],
+                "version": version,
                 "features": [str(f)[:32] for f in features[:32]] if isinstance(features, list) else [],
                 "invisible": message.get("presence") == "invisible",
             }
+            if self._check_peer_version(peer, version):
+                return True  # too old for the network: told to update, nothing else is exchanged
             if self.friends.is_friend(nid) and self.friends.set_tauth(nid, str(message.get("tauth", ""))) \
                     and self.settings.get("stealth"):
                 self.runtime.submit(self._publish_onion())  # let this friend through our stealth service
             self.runtime.post_to_ui(self._social_changed, nid)
+            return True
+        if kind == "update_required":
+            self._on_update_required(message, peer)
             return True
         if kind == "typing":
             if self.friends.is_friend(nid):
@@ -19572,6 +19600,59 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             if peer.state == "authenticated":
                 self.session.send_to_peer(peer, self._node_info())
 
+    def _update_required_message(self) -> dict[str, Any]:
+        return {"type": "update_required", "min_version": NETWORK_MIN_VERSION, "latest": __version__}
+
+    def _check_peer_version(self, peer: PeerRecord, version: str) -> bool:
+        """A peer told us its version (asyncio thread). Too old for the network → tell it to update and stop using
+        its data (True). Newer than ours → check for the update now. An old peer that updated is greeted again."""
+        nid = peer.node_id
+        if below_network_minimum(version):
+            if self._outdated_peers.get(nid) != version:
+                self._post_log("sys", f"{peer.short_id} runs ZeroNode v{version}, older than the minimum "
+                                      f"v{NETWORK_MIN_VERSION} for the network — asked it to update; no data is "
+                                      "exchanged with it until then.")
+            self._outdated_peers[nid] = version
+            self.session.send_to_peer(peer, self._update_required_message())
+            return True
+        if self._outdated_peers.pop(nid, None) is not None:
+            self._post_log("ok", f"{peer.short_id} updated to v{version} — connected normally again.")
+            self.runtime.post_to_ui(self._greet_again, nid)
+        if is_newer_version(version, __version__):
+            self._update_hint(f"{peer.short_id} runs v{version}")
+        return False
+
+    async def _greet_outdated(self, peers: list[PeerRecord]) -> None:
+        for peer in peers:
+            self.session.send_to_peer(peer, self._node_info())
+            self.session.send_to_peer(peer, self._update_required_message())
+
+    def _greet_again(self, node_id: str) -> None:
+        self._announced_peers.pop(node_id, None)
+        self._announce_new_peers()
+
+    def _on_update_required(self, message: dict[str, Any], peer: PeerRecord) -> None:
+        """A peer says our version is too old for the network (asyncio thread). Unsigned, so it only makes us CHECK
+        GitHub: an update is installed without asking only if a signed release at least that new really exists."""
+        minimum = clean_display_name(message.get("min_version", ""))[:32]
+        if not below_network_minimum(__version__, minimum):
+            return
+        if not self._required_min or version_key(minimum) > version_key(self._required_min):
+            self._required_min = minimum
+            self._post_log("err", f"⚠ The network now needs ZeroNode v{minimum} or newer (you have v{__version__}) — "
+                                  "updated peers stop exchanging data with this version. Getting the signed update …")
+        self._update_hint(f"{peer.short_id} requires v{minimum}", urgent=True)
+
+    def _update_hint(self, reason: str, urgent: bool = False) -> None:
+        """Check for an update now instead of at the next scheduled time — at most every 30 minutes (asyncio thread)."""
+        if not getattr(self, "_updates_enabled", False) or self._update_checking:
+            return
+        if time.monotonic() - self._update_checked_at < (UPDATE_HINT_MIN_INTERVAL_S / 6 if urgent
+                                                         else UPDATE_HINT_MIN_INTERVAL_S):
+            return
+        self._post_log("muted", f"Checking for an update now ({reason}).")
+        self.runtime.submit(self._update_check_task())
+
     def _node_info(self) -> dict[str, Any]:
         info = {"type": "node_info", "version": __version__, "features": list(NODE_FEATURES),
                 "presence": "invisible" if self.settings.get("invisible") else "online"}
@@ -21567,6 +21648,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         """Route a verified session message: friends/DMs, swarm discovery, or the transfer engine."""
         if not isinstance(message, dict) or not isinstance(message.get("type"), str):
             return  # malformed (found by fuzzing): every handler expects a text message type
+        if peer.node_id in self._outdated_peers and message["type"] not in ("node_info", "update_required", "ping", "pong"):
+            return  # a client older than NETWORK_MIN_VERSION: nothing it sends is used until it updates
         with contextlib.suppress(Exception):  # data usage (approximate size of what arrived)
             self.usage.count(peer.node_id, message["type"], len(json.dumps(message, separators=(",", ":"), default=str)), "rx")
         if self._handle_social(message, peer):
@@ -21596,7 +21679,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             # Every NEW session gets the full greeting: proofs, PEX, inventories, pending
             # friend requests and undelivered messages — not only the first one ever.
             self._announced_peers[peer.node_id] = peer.session_key
-        self.runtime.submit(self._announce_task(pending))
+        outdated = [peer for peer in pending if peer.node_id in self._outdated_peers]
+        if outdated:  # known to run a too-old client: only our version + "update required" until it updates
+            self.runtime.submit(self._greet_outdated(outdated))
+        pending = [peer for peer in pending if peer.node_id not in self._outdated_peers]
+        if pending:
+            self.runtime.submit(self._announce_task(pending))
 
     async def _announce_task(self, peers: list[PeerRecord]) -> None:
         onion_addr = getattr(getattr(self, "tor", None), "onion_address", "") or ""
@@ -24215,6 +24303,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     # GitHub auto-update skeleton
     # ------------------------------------------------------------------
     async def _update_check_task(self) -> None:
+        if self._update_checking:
+            return
+        self._update_checking = True
+        self._update_checked_at = time.monotonic()
+        try:
+            await self._update_check()
+        finally:
+            self._update_checking = False
+
+    async def _update_check(self) -> None:
         # Wait for the listener task's Tor probe; the check never runs over clearnet.
         for _ in range(int(TOR_BOOTSTRAP_TIMEOUT_S) + 20):  # bundled Tor may still be bootstrapping
             if self.tor.available:
@@ -24238,12 +24336,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         latest = str(release.get("tag_name", "")).lstrip("v")
         self._post_log("ok", f"Latest published release: v{latest} (local: v{__version__})")
         if is_newer_version(latest, __version__):
-            if getattr(self, "_update_offered", "") != latest:  # ask once per version, not every day
+            # Required: peers said this version is below the network's minimum, and the signed release reaches it.
+            required = bool(self._required_min) and not below_network_minimum(latest, self._required_min)
+            if getattr(self, "_update_offered", "") != latest or required:  # ask once per version, not every day
                 if not await self._release_ready(release):
                     self._post_log("sys", f"v{latest} is published but not fully signed yet — ZeroNode checks again later.")
                     return
+                if required and getattr(self, "_update_installing", "") == latest:
+                    return
                 self._update_offered = latest
-                self.runtime.post_to_ui(self._prompt_update, release)
+                self.runtime.post_to_ui(self._prompt_update, release, required)
         else:
             self._post_log("ok", "ZeroNode is up to date — no restart required.")
 
@@ -24272,23 +24374,31 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return len(claimed) >= release_threshold(keys)
 
     async def _update_loop(self) -> None:
-        """Check at start and then once a day (ZeroNode often runs in the background for days)."""
+        """Check at start and then about every 6 hours (ZeroNode often runs in the background for days). Peers that
+        run a newer version make it check sooner (see _update_hint)."""
         while True:
-            await self._update_check_task()
-            await asyncio.sleep(24 * 3600)
+            if time.monotonic() - self._update_checked_at > UPDATE_HINT_MIN_INTERVAL_S:
+                await self._update_check_task()
+            await asyncio.sleep(UPDATE_CHECK_INTERVAL_S + random.uniform(-1800, 1800))
 
-    def _prompt_update(self, release: dict[str, Any]) -> None:
-        """Show the retro dark update modal on the Tk thread."""
+    def _prompt_update(self, release: dict[str, Any], required: bool = False) -> None:
+        """Show the retro dark update modal on the Tk thread. A REQUIRED update (the network no longer accepts this
+        version) is downloaded without asking; it's still checked against the release keys before it's installed."""
         latest = str(release.get("tag_name", "")).lstrip("v")
         target = app_update_target()
         assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
         if target is not None and release_keys_configured() and target[1] in assets \
                 and target[1] + RELEASE_SIG_SUFFIX in assets and os.access(target[0].parent, os.W_OK):
-            dialog = UpdateDialog(self, __version__, latest)
-            self.wait_window(dialog)
-            if dialog.result != "apply":
-                self.log("sys", "Update postponed — ZeroNode keeps running the current version.")
-                return
+            if required:
+                self._update_installing = latest
+                self.log("err", f"⚠ Required update: installing ZeroNode v{latest} (the network no longer accepts "
+                                f"v{__version__}).")
+            else:
+                dialog = UpdateDialog(self, __version__, latest)
+                self.wait_window(dialog)
+                if dialog.result != "apply":
+                    self.log("sys", "Update postponed — ZeroNode keeps running the current version.")
+                    return
             asset, sig = assets[target[1]], assets[target[1] + RELEASE_SIG_SUFFIX]
             self.log("sys", f"Downloading ZeroNode v{latest} through Tor ({format_bytes(int(asset.get('size') or 0))}) "
                             "— you can keep using ZeroNode meanwhile.")
@@ -24301,9 +24411,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.log("ok", f"ZeroNode v{latest} is available. Download the new app from {page} "
                            "(link copied — open it in Tor Browser). Your data stays where it is.")
             return
-        dialog = UpdateDialog(self, __version__, latest)
-        self.wait_window(dialog)
-        if dialog.result == "apply" and release_keys_configured():
+        if required and release_keys_configured():
+            result = "apply"  # the source version installs a required update without asking too
+            self._update_installing = latest
+            self.log("err", f"⚠ Required update: installing ZeroNode v{latest} (the network no longer accepts "
+                            f"v{__version__}).")
+        else:
+            dialog = UpdateDialog(self, __version__, latest)
+            self.wait_window(dialog)
+            result = dialog.result
+        if result == "apply" and release_keys_configured():
             assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
             code, sig = assets.get(RELEASE_ASSET_NAME), assets.get(RELEASE_ASSET_NAME + RELEASE_SIG_SUFFIX)
             if code is None or sig is None:
@@ -24312,7 +24429,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.log("sys", f"Downloading signed v{latest} through Tor …")
             self.runtime.submit(self._signed_update_task(latest, str(code["browser_download_url"]), str(sig["browser_download_url"])))
             return
-        if dialog.result == "apply":
+        if result == "apply":
             asset = pick_release_asset(release)
             if asset is None:
                 self.log("err", "Update accepted, but the release carries no downloadable binary asset.")
@@ -24347,7 +24464,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         except Exception as exc:  # noqa: BLE001 - network: try again next start
             with contextlib.suppress(OSError):
                 staged.unlink()
-            self._post_log("err", f"Update download failed: {exc} — ZeroNode tries again at the next start.")
+            self._update_installing = ""
+            self._post_log("err", f"Update download failed: {exc} — ZeroNode tries again later.")
             return
         if not is_newer_version(version, __version__) or not verify_release_digest(
                 digest.hexdigest(), version, sig.decode("ascii", "replace")):
@@ -24395,9 +24513,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             status, code = await tor_https_get(self.tor, code_url, max_bytes=40 * 1024 * 1024, timeout=600)
             sig_status, sig = await tor_https_get(self.tor, sig_url, max_bytes=4096, timeout=120)
         except Exception as exc:
+            self._update_installing = ""
             self._post_log("err", f"Signed update download failed: {exc}")
             return
         if status != 200 or sig_status != 200:
+            self._update_installing = ""
             self._post_log("err", f"Signed update download failed (HTTP {status}/{sig_status}).")
             return
         if not is_newer_version(version, __version__) or not verify_release(code, version, sig.decode("ascii", "replace")):
@@ -24408,7 +24528,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _confirm_install_update(self, version: str, code: bytes) -> None:
         from tkinter import messagebox
-        if not messagebox.askyesno(
+        required = getattr(self, "_update_installing", "") == version  # the network no longer accepts this version
+        if not required and not messagebox.askyesno(
             "Install update", f"Install the verified ZeroNode v{version}? The current version is kept as a backup.",
             parent=self,
         ):
@@ -29826,6 +29947,53 @@ def run_selftest(args: argparse.Namespace) -> int:
     finally:
         globals().update(RELEASE_SIGNING_PUBKEYS=saved_keys[0], RELEASE_SIGNATURES_REQUIRED=saved_keys[1],
                          RELEASE_SIGNING_PUBKEY=saved_keys[2])
+
+    # --- Updates spread fast; a critical release cuts off older clients until they update ---
+    import types
+    saved_floor = NETWORK_MIN_VERSION
+    UpStub = type("UpStub", (), {n: ZeroNodeApp.__dict__[n] for n in (
+        "_check_peer_version", "_on_update_required", "_update_hint", "_update_required_message", "_dispatch_data",
+        "_greet_again")})
+    up = UpStub()
+    up_sent: list[str] = []
+    up_jobs: list[str] = []
+    up_handled: list[str] = []
+    up._outdated_peers, up._required_min, up._updates_enabled, up._update_checking = {}, "", True, False
+    up._update_checked_at = -1e9
+    up._post_log = lambda *_a: None
+    up.session = types.SimpleNamespace(send_to_peer=lambda _p, m: up_sent.append(m["type"]))
+    up.runtime = types.SimpleNamespace(submit=lambda job: up_jobs.append(job), post_to_ui=lambda f, *_a: up_jobs.append("greet"))
+    up._update_check_task = lambda: "check"
+    up.usage = types.SimpleNamespace(count=lambda *_a: None)
+    up._handle_social = lambda m, _p: up_handled.append(m["type"]) or True
+    old_peer = types.SimpleNamespace(node_id="ab" * 32, short_id="abab")
+    try:
+        globals()["NETWORK_MIN_VERSION"] = "9.0.0"
+        refused = up._check_peer_version(old_peer, "8.0.2-alpha")
+        for kind in ("dm", "group_post", "node_info"):
+            up._dispatch_data({"type": kind}, old_peer)
+        gated = up_handled == ["node_info"] and up_sent == ["update_required"]
+        readmitted = not up._check_peer_version(old_peer, "9.0.0") and not up._outdated_peers and "greet" in up_jobs
+        up_jobs.clear()
+        up._check_peer_version(old_peer, "99.0.0")   # a peer runs a newer version: check now …
+        up._update_checked_at = time.monotonic()      # (the check ran)
+        up._check_peer_version(old_peer, "99.0.1")   # … but not again within 30 minutes
+        hinted = up_jobs == ["check"]
+        up._on_update_required({"min_version": "1.0.0"}, old_peer)   # a lie (we're newer): ignored
+        ignored_lie = up._required_min == ""
+        up._update_checked_at = time.monotonic() - UPDATE_HINT_MIN_INTERVAL_S / 6 - 1
+        up._on_update_required({"min_version": "99.0.0"}, old_peer)  # really too old: urgent check
+        required = up._required_min == "99.0.0" and up_jobs == ["check", "check"]
+    finally:
+        globals()["NETWORK_MIN_VERSION"] = saved_floor
+    floor_ok = (below_network_minimum("8.0.2-alpha", "8.0.2") and not below_network_minimum("8.0.2", "8.0.2-alpha")
+                and not below_network_minimum("", "9.0.0") and not below_network_minimum("8.0.2", "")
+                and not below_network_minimum(__version__) and UPDATE_CHECK_INTERVAL_S <= 6 * 3600)
+    check("updates spread fast: checked every 6 hours and right away when a peer runs a newer version (rate-limited); "
+          "a critical release stops data from older clients and tells them to update — a false 'update required' "
+          "changes nothing",
+          refused and gated and readmitted and hinted and ignored_lie and required and floor_ok,
+          f"{refused} {gated} {readmitted} {hinted} {ignored_lie} {required} {floor_ok}")
 
     # --- Portable zip: everything zeronode.py needs (its parts, docs, licenses) and the Tor bundle with its licenses ---
     # (Made from the source version only — an app build has no zeronode.py to pack; it refuses with a clear message.)

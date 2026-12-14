@@ -318,16 +318,29 @@ sudo dnf install gh && gh auth login       # the release script uses the GitHub 
 **Each release:**
 
 ```bash
-# 1. bump __version__ in zeronode.py (e.g. "8.0.1"), add a CHANGELOG.md entry, commit
-git tag v8.0.1 && git push origin main v8.0.1
+# 1. set the version (+ a CHANGELOG.md entry to fill in), commit
+python packaging/release.py --bump 8.0.1          # add --critical for a required update (see below)
+git commit -am "Version 8.0.1" && git push
+git tag v8.0.1 && git push origin v8.0.1
 # 2. GitHub Actions builds + tests the .exe and AppImage, makes zeronode-source.zip, signs everything with the
 #    CI key and attaches it all to the release (1 of 2 signatures). When that run is green:
 python packaging/release.py --key ~/zeronode-release.pem --release v8.0.1
-# 3. checks the source package on GitHub is byte-for-byte your code, adds your signature (2 of 2), uploads it
+# 3. checks the source package on GitHub contains exactly your code, adds your signature (2 of 2), uploads it
 ```
 
-Every ZeroNode then offers the update within a day. Until step 3, a release has only one signature, so nobody is
-offered it — pushing the tag first is safe.
+Until step 3, a release has only one signature, so nobody is offered it — pushing the tag first is safe.
+
+**How fast it spreads.** Every ZeroNode checks at start and about every 6 hours. Peers also tell each other their
+version when they connect, and a node that sees a peer with a newer version checks right away (at most every 30
+minutes) — so once a few people have updated, the rest are offered it within minutes of connecting to them.
+
+**Required (critical) updates.** `--bump X --critical` also sets `NETWORK_MIN_VERSION = X`. Nodes running that
+release stop using data from older clients and send them "update required"; an older client (8.0.3 or newer)
+that hears this checks GitHub at once and installs the signed release **without asking**, then offers the
+restart. The message itself proves nothing — it only makes the client check; what gets installed must still be
+signed by 2 of the 3 keys, so a fake "update required" changes nothing. Use it only for fixes the network
+really needs: older clients are cut off from updated ones until they update. (Clients from before this feature
+— 8.0.2 and older — don't understand the message; they're still cut off and update at their next check.)
 
 **A key is lost or stolen:** replace just that one — the other two keep working:
 

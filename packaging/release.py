@@ -29,6 +29,7 @@ built the apps, made zeronode-source.zip and signed everything with the CI key):
 NEW VERSION — set the version and add its changelog entry in one go (then edit the entry's text):
 
     python packaging/release.py --bump 8.0.3-alpha
+    python packaging/release.py --bump 8.0.3-alpha --critical   # required update: older clients are cut off
 
 A KEY WAS LOST OR STOLEN — replace just that one (the other two keep working):
 
@@ -201,8 +202,10 @@ def rotate(zn, role: str, key_path: Path) -> int:
     return 0
 
 
-def bump(version: str) -> int:
-    """Set __version__ in zeronode.py and add a CHANGELOG.md entry for it — the tag must match exactly."""
+def bump(version: str, critical: bool = False) -> int:
+    """Set __version__ in zeronode.py and add a CHANGELOG.md entry for it — the tag must match exactly. --critical
+    also sets NETWORK_MIN_VERSION to it: once released, updated nodes stop exchanging data with older clients and
+    tell them to update (they install it without asking)."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", version):
         print("ERROR: give the version like 8.0.3-alpha or 8.1.0 (no 'v').", file=sys.stderr)
         return 2
@@ -215,12 +218,23 @@ def bump(version: str) -> int:
     if zn_key(version) <= zn_key(current.group(1)):
         print(f"ERROR: {version} isn't newer than the current {current.group(1)}.", file=sys.stderr)
         return 2
-    (ROOT / "zeronode.py").write_text(source[:current.start(1)] + version + source[current.end(1):], encoding="utf-8")
+    source = source[:current.start(1)] + version + source[current.end(1):]
+    if critical:
+        floor = re.search(r'^NETWORK_MIN_VERSION = "([^"]*)"', source, re.MULTILINE)
+        if floor is None:
+            print("ERROR: no NETWORK_MIN_VERSION line in zeronode.py.", file=sys.stderr)
+            return 2
+        source = source[:floor.start(1)] + version + source[floor.end(1):]
+    (ROOT / "zeronode.py").write_text(source, encoding="utf-8")
     changelog = ROOT / "CHANGELOG.md"
     text = changelog.read_text(encoding="utf-8") if changelog.is_file() else "# Changelog\n\n"
     head, _, rest = text.partition("\n## ")
     changelog.write_text(f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n\n## {rest}" if rest else
                          f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n", encoding="utf-8")
+    if critical:
+        print(f"CRITICAL: NETWORK_MIN_VERSION = {version}. Once this release is out, clients older than {version} are\n"
+              "cut off from updated nodes and told to update (they install it without asking). Use it only for fixes\n"
+              "the network really needs — and only after the release is signed, as usual.\n")
     print(f"zeronode.py now says {version}, and CHANGELOG.md has a new '## {version}' entry — write what changed there.\n"
           "Then:\n"
           f'  git commit -am "Version {version}" && git push\n'
@@ -285,6 +299,8 @@ def main() -> int:
     parser.add_argument("--setup", action="store_true", help="make the three release keys (once)")
     parser.add_argument("--rotate", choices=sorted(ROLE_MARKERS), help="replace one lost or stolen release key")
     parser.add_argument("--bump", metavar="VERSION", help="set a new version + add its CHANGELOG.md entry")
+    parser.add_argument("--critical", action="store_true",
+                        help="--bump: make it a required update (older clients are cut off until they update)")
     parser.add_argument("--key", action="append", help="a release key file (can be given more than once)")
     parser.add_argument("--paper", action="store_true", help="also sign with the paper key (you type it in)")
     parser.add_argument("--ci", action="store_true", help=f"GitHub Actions: sign with the {CI_KEY_ENV} secret")
@@ -295,7 +311,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.bump:
-        return bump(args.bump)
+        return bump(args.bump, args.critical)
     zn = load_zeronode()
     if args.setup:
         return setup(zn, Path(args.key_file).expanduser())
