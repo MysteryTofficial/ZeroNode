@@ -20497,13 +20497,23 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._dnd_ready = True
         command = self.register(self._on_drop)
 
-        def register(widget: tk.Misc) -> None:
+        # Every widget of the window, each once. (Walked with a list and a "seen" set, not recursion: on Windows a
+        # menu's internal copy lists itself as its own child, which sent a recursive walk round in circles.)
+        seen: set[str] = set()
+        todo: list[Any] = [self]
+        while todo and len(seen) < 5000:
+            widget = todo.pop()
+            name = str(widget)
+            if name in seen:
+                continue
+            seen.add(name)
+            if isinstance(widget, tk.Menu):
+                continue  # (menus aren't drop targets)
             with contextlib.suppress(tk.TclError):
                 self.tk.call("tkdnd::drop_target", "register", widget._w, ("DND_Files",))
                 self.tk.call("bind", widget._w, "<<Drop:DND_Files>>", f"{command} %D")
-            for child in widget.winfo_children():
-                register(child)
-        register(self)
+            with contextlib.suppress(tk.TclError, KeyError):
+                todo.extend(widget.winfo_children())
 
     def _on_drop(self, data: str) -> str:
         """tkdnd calls this with the dropped paths (a Tcl list). Returns the drop action for the source program."""
