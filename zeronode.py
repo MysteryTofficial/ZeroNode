@@ -235,9 +235,9 @@ UPDATE_CHECK_URL = f"{GITHUB_API_ROOT}/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releas
 # update, and a lost one doesn't stop you. A release signed by 2 keys can ship a new key list (rotation).
 # Empty = updates are announced but never installed automatically.
 RELEASE_SIGNING_PUBKEYS: tuple[str, ...] = (
-    "7937e29a839337d3bca89f36d6464a59b670736dd5facecd7ab327222e9ccd0d",  # laptop key
-    "68a4cb2c9067c666d3f613a1bad3b4c53de45645864d4a59e4e59329fb6ab159",  # GitHub Actions key
-    "840334a8dfd1d2c6ceb1fd722fc2df8ae5718633c70ce3b1334fce3633f8aff4",  # paper key (emergency)
+    "4f576c68f50d6902a98f046b04366fd146d9d7cada79b38824a1e07e99174adf",  # laptop key
+    "e7c18e8b3db07dc27e9d1bca9be7d1b268b1057a17f2995d318472eb1f8d35cb",  # GitHub Actions key
+    "02cf9d7a912974ed2ccd50a7087aa7ff85f711e8daf05852d8c823dc5f8bb0af",  # paper key (emergency)
 )
 RELEASE_SIGNATURES_REQUIRED = 2
 RELEASE_SIGNING_PUBKEY = ""  # (older single-key setting — still accepted, counts as one of the keys)
