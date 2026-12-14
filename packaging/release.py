@@ -26,6 +26,10 @@ built the apps, made zeronode-source.zip and signed everything with the CI key):
   Lost your laptop?  sign with the paper key instead:  --paper
   No CI key?         sign with two of your keys:       --key ~/zeronode-release.pem --paper
 
+NEW VERSION — set the version and add its changelog entry in one go (then edit the entry's text):
+
+    python packaging/release.py --bump 8.0.3-alpha
+
 A KEY WAS LOST OR STOLEN — replace just that one (the other two keep working):
 
     python packaging/release.py --rotate laptop      (or: ci, paper)
@@ -197,6 +201,35 @@ def rotate(zn, role: str, key_path: Path) -> int:
     return 0
 
 
+def bump(version: str) -> int:
+    """Set __version__ in zeronode.py and add a CHANGELOG.md entry for it — the tag must match exactly."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", version):
+        print("ERROR: give the version like 8.0.3-alpha or 8.1.0 (no 'v').", file=sys.stderr)
+        return 2
+    source = (ROOT / "zeronode.py").read_text(encoding="utf-8")
+    current = re.search(r'^__version__ = "([^"]+)"', source, re.MULTILINE)
+    if current is None:
+        print("ERROR: no __version__ line in zeronode.py.", file=sys.stderr)
+        return 2
+    zn_key = load_zeronode().version_key
+    if zn_key(version) <= zn_key(current.group(1)):
+        print(f"ERROR: {version} isn't newer than the current {current.group(1)}.", file=sys.stderr)
+        return 2
+    (ROOT / "zeronode.py").write_text(source[:current.start(1)] + version + source[current.end(1):], encoding="utf-8")
+    changelog = ROOT / "CHANGELOG.md"
+    text = changelog.read_text(encoding="utf-8") if changelog.is_file() else "# Changelog\n\n"
+    head, _, rest = text.partition("\n## ")
+    changelog.write_text(f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n\n## {rest}" if rest else
+                         f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n", encoding="utf-8")
+    print(f"zeronode.py now says {version}, and CHANGELOG.md has a new '## {version}' entry — write what changed there.\n"
+          "Then:\n"
+          f'  git commit -am "Version {version}" && git push\n'
+          f"  git tag v{version} && git push origin v{version}\n"
+          "  (wait for the green build + release run on GitHub)\n"
+          f"  python packaging/release.py --key <your key file> --release v{version}")
+    return 0
+
+
 def load_keys(zn, args) -> list:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -235,6 +268,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--setup", action="store_true", help="make the three release keys (once)")
     parser.add_argument("--rotate", choices=sorted(ROLE_MARKERS), help="replace one lost or stolen release key")
+    parser.add_argument("--bump", metavar="VERSION", help="set a new version + add its CHANGELOG.md entry")
     parser.add_argument("--key", action="append", help="a release key file (can be given more than once)")
     parser.add_argument("--paper", action="store_true", help="also sign with the paper key (you type it in)")
     parser.add_argument("--ci", action="store_true", help=f"GitHub Actions: sign with the {CI_KEY_ENV} secret")
@@ -244,6 +278,8 @@ def main() -> int:
     parser.add_argument("--key-file", default="~/zeronode-release.pem", help="--setup: where to save the laptop key")
     args = parser.parse_args()
 
+    if args.bump:
+        return bump(args.bump)
     zn = load_zeronode()
     if args.setup:
         return setup(zn, Path(args.key_file).expanduser())

@@ -2,6 +2,10 @@
 
 ## 8.0.2-alpha
 
+- First automatic update (no other changes).
+
+## 8.0.1-alpha
+
 - Fix: the Linux app couldn't make HTTPS connections on distributions other than Ubuntu (e.g. Fedora), so it
   couldn't check for updates. **8.0.0-alpha can't update itself — please download this version once by hand.**
   From this version on, updates install themselves (signed by 2 of the 3 release keys, downloaded through Tor).
