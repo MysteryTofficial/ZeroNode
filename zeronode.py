@@ -27049,7 +27049,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         post_author, gid_calc, "forum", "body of the submission",
         title="My first topic", meta={"flair": "Question", "color": "#ff66cc", "tags": ["intro", "help"]},
     )
-    forum_post = glog.submissions("new")[0] if glog.submissions("new") else None
+    # (by id, not "the newest": on Windows two posts made right after each other can get the same timestamp)
+    forum_post = next((p for p in glog.submissions("new") if forum_env and p.post_id == forum_env["id"]), None)
     check(
         "forum post customization",
         forum_env is not None
