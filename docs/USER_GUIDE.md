@@ -133,7 +133,15 @@ Open your friend under **💬 Chats** and type in the **bar at the bottom**; **E
 
 Under every message: **↩ reply** (quotes it), quick reactions (👍 ❤️ 😂 😮), **✏ edit** and **🗑 delete** (your
 own messages — changed or removed on both computers), **📌 pin** (pinned messages are listed at the top of the
-chat). **🔍 search** at the top finds messages in this chat.
+chat). At the top of every chat (private and group):
+
+- **🔍 search** finds messages in this chat.
+- **🔕 mute** — no sound or pop-up from this chat (the unread count still shows).
+- **🖼 media** — every photo, voice message and file ever shared in the chat, in one place.
+- **💾 export** — save the chat as a readable web page (.html) or plain text (.txt). That file is **not encrypted**.
+
+**Drag and drop:** drop files on the window to send them into the open chat, into a group (on the group's pages),
+or to share them (anywhere else) — ZeroNode always asks first.
 
 - Under your messages: **⏳ waiting**, **📮 with 2 friends** (see below), **✓ sent**, **✓✓ delivered**.
 - **Offline delivery:** when your friend is offline, ZeroNode seals the message so only they can open it and
@@ -303,6 +311,31 @@ At the top of a group chat: **📊 poll** (a question with answers; members vote
 can be set by the owner or an admin — every member deletes older messages. Owners and admins can **🛡 remove** other
 members' messages and files (other members' ZeroNode checks that the removal really comes from an owner/admin).
 
+**📅 Reminders:** for events you answered ✔ or ?, ZeroNode reminds you 15 minutes before and when it starts
+(switch it off under Settings → Privacy & Tor).
+
+### Group notes and tasks
+On a group's page: **📝 Notes** — shared pages everyone in the group can read and edit (plans, packing lists, how-tos;
+**bold**, *italic*, lists and headings work). Whoever started a note, the owner and admins can delete it.
+**✅ Tasks** — the group's to-do board with three columns (To do · Doing · Done): anyone adds a task, **takes it**,
+and moves it along with ◀ ▶. Notes and tasks are encrypted for members only and never disappear with the chat.
+
+**Offline delivery in groups:** if you post while nobody else in the group is online, ZeroNode seals the post for
+the members it saw most recently and leaves it with friends who are online (like private messages). The first of
+those members to come back gets it and passes it on to the rest of the group.
+
+### Use ZeroNode on several computers (linked devices)
+Settings → **Identity** → **📱 Your devices**. On the computer you already use: **＋ Link a new device** shows a code
+(valid 10 minutes, once). On the new computer: **🔗 Link this computer to my other device** and paste it. The first
+computer asks you to confirm — both show the same short code.
+
+Linked computers share your friends, private chats (history and every new message), groups, bookmarks and muted
+chats. Your friends see **one** contact: a message from any of your computers lands in the same chat, and their
+messages reach whichever of your computers is online. Each computer keeps its own keys — nothing secret is copied.
+Only link computers that are yours (a linked computer can read and send your messages). **unlink** stops it at once,
+for you and for your friends. To keep a folder the same on your computers, use **Share a folder** in the chat with
+your other device (it appears as a friend, 📱 + its name).
+
 ### Introduce friends to each other
 In a chat, **🤝 introduce** picks another friend: both get each other's contact card (and whether you verified
 them) under **👥 People → Introductions** and can add each other with one click.
@@ -372,6 +405,7 @@ fix. **📊 Data usage** shows what ZeroNode sent and received today, over the l
 | 👻 Invisible mode | Stay connected, but friends see you as offline |
 | 🕶 Stealth mode | Only your friends can even reach your address (Tor client authorization). New people can't add you while it's on — you can still add them |
 | 🔔 Notifications | Desktop notifications for new messages; the text is hidden unless you switch that on |
+| 🔊 Sound / 🌙 Quiet hours | A chime or pop for new messages (or off); quiet hours (e.g. 22:00–07:00) mean no sounds or pop-ups at night — messages still arrive and the counts still show |
 | 🌉 Tor bridges | snowflake / obfs4 / webtunnel for networks that block Tor (used from the next start) |
 | 🔒 Password | Encrypts your keys, chats, friends, groups and settings on disk; asked at every start. Downloads and shared files aren't encrypted. A forgotten password can't be recovered |
 | 🧨 Wipe everything | Emergency: overwrites and deletes this profile and closes ZeroNode (type WIPE to confirm) |

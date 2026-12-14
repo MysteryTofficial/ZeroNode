@@ -228,9 +228,12 @@ def bump(version: str, critical: bool = False) -> int:
     (ROOT / "zeronode.py").write_text(source, encoding="utf-8")
     changelog = ROOT / "CHANGELOG.md"
     text = changelog.read_text(encoding="utf-8") if changelog.is_file() else "# Changelog\n\n"
-    head, _, rest = text.partition("\n## ")
-    changelog.write_text(f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n\n## {rest}" if rest else
-                         f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n", encoding="utf-8")
+    if "\n## Unreleased\n" in text:  # what's been written down since the last release becomes this version
+        changelog.write_text(text.replace("\n## Unreleased\n", f"\n## {version}\n", 1), encoding="utf-8")
+    else:
+        head, _, rest = text.partition("\n## ")
+        changelog.write_text(f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n\n## {rest}" if rest else
+                             f"{head.rstrip()}\n\n## {version}\n\n- (describe what changed)\n", encoding="utf-8")
     if critical:
         print(f"CRITICAL: NETWORK_MIN_VERSION = {version}. Once this release is out, clients older than {version} are\n"
               "cut off from updated nodes and told to update (they install it without asking). Use it only for fixes\n"

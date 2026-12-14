@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **📱 Linked devices:** use ZeroNode on several computers as one person — friends, private chats, groups, bookmarks
+  and muted chats are shared; friends see one contact. Each computer keeps its own keys (signed both ways).
+- **Offline delivery in groups:** a post made while no other member is online is sealed for members and left with
+  friends, like private messages.
+- **📝 Group notes and ✅ task board**, and **📅 event reminders** (15 minutes before and at the start).
+- **🖼 Media gallery**, **💾 chat export** (HTML or text) and **🔕 mute** for every chat.
+- **🔊 Notification sounds** and **🌙 quiet hours**.
+- **Drag and drop** files onto the window (into the open chat, a group, or to share them).
+- Updates spread faster: checked every 6 hours and right away when a peer runs a newer version; critical releases
+  (`release.py --bump X --critical`) make older clients update.
+
 ## 8.0.2-alpha
 
 - First automatic update (no other changes).

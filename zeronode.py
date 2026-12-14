@@ -447,6 +447,7 @@ class GroupRecord:
     former_staff: dict[str, float] = field(default_factory=dict)  # ex-owner/ex-admin → when they lost the role
 
 
+GROUP_MAIL_RECIPIENTS = 4     # a post made while no other member is online is sealed for this many members
 GROUP_PREV_SECRETS = 3        # old keys still accepted as proof from KNOWN members (so they get the new key)
 GROUP_MEMBERS_MAX = 1000
 GROUP_GOV_MAX = 400
@@ -810,8 +811,10 @@ class GroupManager:
         self._save(rec)
         return True
 
-    def add_member(self, group_id: str, peer_id: str, node_id: str = "") -> None:
-        """*peer_id* proved it is in the group (a post signed and sealed with the group key, or a key proof)."""
+    def add_member(self, group_id: str, peer_id: str, node_id: str = "", x_key: str = "") -> None:
+        """*peer_id* proved it is in the group (a post signed and sealed with the group key, or a key proof).
+        *x_key*: its encryption key, when it proved it on a connection — so posts can be sealed for it while it's
+        offline (see _mail_group_post)."""
         if not _is_hex(peer_id, 64):
             return
         now = time.time()
@@ -820,11 +823,15 @@ class GroupManager:
             if rec is None:
                 return
             old = rec.members.get(peer_id)
-            rec.members[peer_id] = {"node_id": node_id or peer_id, "seen": now}
+            entry = {"node_id": node_id or peer_id, "seen": now}
+            known_x = x_key if _is_hex(x_key, 64) else str((old or {}).get("x", ""))
+            if known_x:
+                entry["x"] = known_x
+            rec.members[peer_id] = entry
             if len(rec.members) > GROUP_MEMBERS_MAX:
                 for stale in sorted(rec.members, key=lambda k: rec.members[k]["seen"])[:len(rec.members) - GROUP_MEMBERS_MAX]:
                     rec.members.pop(stale, None)
-            if old is not None and now - float(old.get("seen", 0)) < 600:
+            if old is not None and now - float(old.get("seen", 0)) < 600 and old.get("x", "") == known_x:
                 return  # recently saved already
         self._save(rec)
 
@@ -1010,6 +1017,19 @@ def build_group_join_uri(name: str, secret_hex: str, salt_hex: str, owner: str =
     return base
 
 
+def group_id_from_join_uri(uri: str) -> str:
+    """The group id a p2p://group/join link leads to ("" if it isn't one)."""
+    try:
+        parsed = urlparse(uri)
+        q = parse_qs(parsed.query)
+        name, salt = q.get("name", [""])[0], bytes.fromhex(q.get("salt", [""])[0])
+    except (ValueError, TypeError):
+        return ""
+    if parsed.scheme != "p2p" or parsed.netloc != "group" or parsed.path != "/join" or not name or not salt:
+        return ""
+    return derive_group_id(name, salt)
+
+
 def sign_receipt(identity: Any, receipt: dict[str, Any]) -> str:
     if not CRYPTO_AVAILABLE or Ed25519PrivateKey is None or getattr(identity, "ed_private", None) is None:
         return blake3_hex(canonical_json({k: v for k, v in receipt.items() if k != "sig"}).encode("utf-8"))
@@ -1037,7 +1057,7 @@ def verify_receipt(pubkey_hex: str, receipt: dict[str, Any]) -> bool:
 # Private group messaging (Phase 9) — signed, group-key-encrypted posts
 # ---------------------------------------------------------------------------
 
-GROUP_POST_KINDS = ("chat", "forum")
+GROUP_POST_KINDS = ("chat", "forum", "board")  # board: shared notes + the task board (never disappear)
 GROUP_POST_MAX_BYTES = 8 * 1024        # plaintext body cap per post
 GROUP_POST_MAX_TITLE = 160             # forum submission title cap
 GROUP_POST_MAX_FLAIR = 24              # flair badge length cap
@@ -5010,6 +5030,97 @@ NO_OWNER = "0" * 64  # an "owner" hand-over to nobody: the group continues witho
 GROUP_TTL_CHOICES = (0, 3600, 86400, 604800)
 
 
+# Group notes (a small wiki) and the task board: "board" posts, signed and encrypted like every group post. Older
+# versions show them as a one-line chat message ("📝 … updated the note …").
+BOARD_COLUMNS = (("todo", "📋 To do"), ("doing", "🔨 Doing"), ("done", "✅ Done"))
+NOTE_MAX_TITLE = 120
+NOTE_MAX_BYTES = 7000            # note text (the whole signed post must fit GROUP_POST_MAX_BYTES)
+TASK_MAX_TITLE = 200
+
+
+def encode_board_body(summary: str, note: Optional[dict[str, Any]] = None, task: Optional[dict[str, Any]] = None) -> str:
+    body: dict[str, Any] = {"zn": 1, "text": clean_chat_text(summary)[:200]}
+    if note is not None:
+        body["note"] = note
+    if task is not None:
+        body["task"] = task
+    return json.dumps(body, separators=(",", ":"))
+
+
+def decode_board_extra(body: str) -> dict[str, Any]:
+    """The note or task change inside a board post (validated; anything else is ignored)."""
+    out: dict[str, Any] = {}
+    if not body.startswith('{"zn":1'):
+        return out
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return out
+    if not isinstance(data, dict):
+        return out
+    note, task = data.get("note"), data.get("task")
+    if isinstance(note, dict) and _is_hex(str(note.get("id", "")), 64) and note.get("op") in ("save", "delete"):
+        out["note"] = {"id": str(note["id"]), "op": note["op"],
+                       "title": clean_chat_text(note.get("title", ""))[:NOTE_MAX_TITLE],
+                       "body": _CONTROL_CHARS_RE.sub("", str(note.get("body") or ""))[:NOTE_MAX_BYTES]}
+    elif isinstance(task, dict) and _is_hex(str(task.get("id", "")), 64) and \
+            task.get("op") in ("add", "move", "assign", "rename", "delete"):
+        who = str(task.get("who", ""))
+        col = str(task.get("col", ""))
+        out["task"] = {"id": str(task["id"]), "op": task["op"],
+                       "title": clean_chat_text(task.get("title", ""))[:TASK_MAX_TITLE],
+                       "col": col if col in dict(BOARD_COLUMNS) else "", "who": who if _is_hex(who, 64) else ""}
+    return out
+
+
+def group_board(posts: list[Any], moderators: set[str], banned: Any = ()) -> dict[str, dict[str, dict[str, Any]]]:
+    """Replay the board posts (oldest first) into the current notes and tasks. Anyone in the group can write and edit
+    notes and move tasks; deleting (and renaming a task) is for whoever made it, the owner and admins; a task can be
+    given to anyone, but only its maker, a moderator or the person themselves can change who has it."""
+    notes: dict[str, dict[str, Any]] = {}
+    tasks: dict[str, dict[str, Any]] = {}
+    banned = set(banned)
+    for post in sorted(posts, key=lambda p: (p.ts, p.post_id)):
+        if post.author in banned:
+            continue
+        extra = decode_board_extra(post.text)
+        note, task = extra.get("note"), extra.get("task")
+        if note is not None:
+            current = notes.get(note["id"])
+            if note["op"] == "save" and note["title"]:
+                if current is None:
+                    notes[note["id"]] = {"id": note["id"], "creator": post.author, "created": post.ts, "title": note["title"],
+                                         "body": note["body"], "by": post.author, "at": post.ts, "revisions": 1,
+                                         "deleted": False}
+                elif not current["deleted"]:
+                    current.update(title=note["title"], body=note["body"], by=post.author, at=post.ts,
+                                   revisions=current["revisions"] + 1)
+            elif note["op"] == "delete" and current is not None and \
+                    (post.author == current["creator"] or post.author in moderators):
+                current["deleted"] = True
+        elif task is not None:
+            current = tasks.get(task["id"])
+            if task["op"] == "add":
+                if current is None and task["title"]:
+                    tasks[task["id"]] = {"id": task["id"], "creator": post.author, "created": post.ts,
+                                         "title": task["title"], "col": "todo", "who": "", "at": post.ts, "deleted": False}
+                continue
+            if current is None or current["deleted"]:
+                continue
+            may_manage = post.author == current["creator"] or post.author in moderators
+            if task["op"] == "move" and task["col"]:
+                current.update(col=task["col"], at=post.ts)
+            elif task["op"] == "assign" and (may_manage or task["who"] in ("", post.author) and
+                                               current["who"] in ("", post.author)):
+                current.update(who=task["who"], at=post.ts)
+            elif task["op"] == "rename" and may_manage and task["title"]:
+                current.update(title=task["title"], at=post.ts)
+            elif task["op"] == "delete" and may_manage:
+                current["deleted"] = True
+    return {"notes": {k: v for k, v in notes.items() if not v["deleted"]},
+            "tasks": {k: v for k, v in tasks.items() if not v["deleted"]}}
+
+
 def decode_chat_extra(body: str) -> dict[str, Any]:
     """Reply quote and reaction/edit/delete of a group-chat body (validated)."""
     out: dict[str, Any] = {}
@@ -5199,7 +5310,10 @@ class FriendsManager:
                     "tauth": str(entry.get("tauth", "")) if valid_tor_auth_pub(entry.get("tauth", "")) else "",
                     "read_until": float(entry.get("read_until", 0) or 0),
                     "ops": [o for o in (entry.get("ops") or [])[-200:] if isinstance(o, dict) and clean_chat_op(o)],
+                    "certs": [c for c in (entry.get("certs") or [])[:64] if isinstance(c, dict)],
+                    "revokes": [c for c in (entry.get("revokes") or [])[:64] if isinstance(c, dict)],
                 }
+        self._rebuild_devices_locked()
 
     @staticmethod
     def _write_private(path: Path, text: str) -> None:
@@ -5389,6 +5503,96 @@ class FriendsManager:
         with self._lock:
             entry = self._friends.get(node_id, {})
             return str(entry.get("ed", "")), str(entry.get("x", ""))
+
+    # -- a friend's linked devices --------------------------------------------
+    def _rebuild_devices_locked(self) -> None:
+        self._device_owner: dict[str, str] = {}
+        for node_id, entry in self._friends.items():
+            if entry.get("state") == "friend" and entry.get("certs"):
+                for device in linked_devices_of(node_id, entry["certs"], entry.get("revokes") or []):
+                    if self._friends.get(device, {}).get("state") != "friend":  # (one of YOUR devices stays itself)
+                        self._device_owner.setdefault(device, node_id)
+
+    def learn_devices(self, friend_id: str, certs: list[Any], revokes: list[Any] = ()) -> set[str]:
+        """A friend's device certificates arrived (from the friend or one of its devices). Kept when they really link
+        devices to this friend; newer revocations always count. Returns the friend's devices now."""
+        with self._lock:
+            entry = self._friends.get(friend_id)
+            if entry is None or entry.get("state") != "friend":
+                return set()
+            valid = [c for c in certs[:64] if verify_device_cert(c)]
+            gone = [r for r in revokes[:64] if verify_device_cert(r, "zn-device-revoke-v1")]
+            merged = {json.dumps(c, sort_keys=True): c for c in list(entry.get("certs") or []) + valid}
+            merged_revokes = {json.dumps(r, sort_keys=True): r for r in list(entry.get("revokes") or []) + gone}
+            new_certs = sorted(merged.values(), key=lambda c: -c["at"])[:64]
+            new_revokes = sorted(merged_revokes.values(), key=lambda r: -r["at"])[:64]
+            devices = linked_devices_of(friend_id, new_certs, new_revokes)
+            new_certs = [c for c in new_certs if c["owner"] in devices | {friend_id} and c["device"] in devices | {friend_id}]
+            if (new_certs, new_revokes) != (entry.get("certs"), entry.get("revokes")):
+                entry["certs"], entry["revokes"] = new_certs, new_revokes
+                self._rebuild_devices_locked()
+                self._save_locked()
+            return devices
+
+    def device_owner(self, node_id: str) -> str:
+        """The friend that *node_id* is a linked device of ("" if none)."""
+        with self._lock:
+            return getattr(self, "_device_owner", {}).get(node_id, "")
+
+    def devices_of(self, friend_id: str) -> list[str]:
+        with self._lock:
+            return sorted(d for d, owner in getattr(self, "_device_owner", {}).items() if owner == friend_id)
+
+    def merge_rows(self, node_id: str, rows: list[Any]) -> int:
+        """Private messages copied from your other device: add the ones missing here (statuses only move forward).
+        Returns how many changed."""
+        rank = {"queued": 0, "sent": 1, "delivered": 2}
+        changed = 0
+        with self._lock:
+            if self._friends.get(node_id, {}).get("state") != "friend":
+                return 0
+            self.messages(node_id)
+            log = self._logs[node_id]
+            index = {r["id"]: r for r in log}
+            for raw in rows[:DEVICE_SYNC_BATCH * 10]:
+                row = clean_synced_row(raw)
+                if row is None:
+                    continue
+                current = index.get(row["id"])
+                if current is None:
+                    log.append(row)
+                    index[row["id"]] = row
+                    changed += 1
+                elif current.get("mine") and rank.get(row.get("status", ""), -1) > rank.get(current.get("status", ""), -1):
+                    current["status"] = row["status"]
+                    changed += 1
+                elif row.get("deleted") and not current.get("deleted"):
+                    current.update(deleted=True, text="")
+                    current.pop("attach", None)
+                    changed += 1
+            if changed:
+                log.sort(key=lambda r: r.get("ts", 0))
+                self._save_log_locked(node_id)
+        return changed
+
+    def merge_friend(self, node_id: str, entry: dict[str, Any]) -> bool:
+        """A friend (or block) from your other device. Never removes or downgrades anything here."""
+        if not _is_hex(node_id, 64) or entry.get("state") not in ("friend", "blocked"):
+            return False
+        with self._lock:
+            current = self._friends.get(node_id)
+            if current is not None and (current.get("state") == entry["state"] or current.get("state") == "blocked"):
+                return False
+            self._set_locked(node_id, entry["state"], clean_display_name(entry.get("name", "")))
+            new = self._friends[node_id]
+            ed, x = str(entry.get("ed", "")), str(entry.get("x", ""))
+            if _is_hex(ed, 64) and _is_hex(x, 64) and _gossip_identity_ok(node_id, ed):
+                new["ed"], new["x"] = ed, x
+                if entry.get("verified") == ed:
+                    new["verified"] = ed
+            self._rebuild_devices_locked()
+            self._save_locked()
+            return True
 
     # -- introductions ("Alice, meet Bob") -----------------------------------------
     def add_intro(self, by: str, node: str, name: str, onion: str, port: int, verified: bool) -> bool:
@@ -6865,6 +7069,116 @@ class SearchDirectory:
 
 
 # ---------------------------------------------------------------------------
+# Linked devices: one person, several computers — each keeps its own keys
+# ---------------------------------------------------------------------------
+# Two devices are linked when each has signed "that one is my device" (a pair of certificates). Friends' apps
+# accept the pair (checked against the friend's own key) and then treat every linked device as the same person.
+DEVICE_LINK_TTL_S = 600          # a link code works for 10 minutes, once
+DEVICES_MAX = 8
+DEVICE_SYNC_DMS = 300            # newest private messages per chat copied between your devices
+DEVICE_SYNC_BATCH = 60           # messages per sync message (each fits one encrypted frame)
+DEVICE_LINK_PREFIX = "zn://link/"
+
+
+def make_device_cert(identity: Any, device_id: str, at: Optional[int] = None) -> dict[str, Any]:
+    """*identity* says: "*device_id* is my device" (signed). Two of these, one in each direction, link two devices."""
+    cert = {"kind": "zn-device-v1", "owner": identity.node_id, "ed": identity.ed_public_raw.hex(), "device": device_id,
+            "at": int(at if at is not None else time.time())}
+    cert["sig"] = _sign_dict(identity, cert)
+    return cert
+
+
+def make_device_revoke(identity: Any, device_id: str) -> dict[str, Any]:
+    revoke = {"kind": "zn-device-revoke-v1", "owner": identity.node_id, "ed": identity.ed_public_raw.hex(),
+              "device": device_id, "at": int(time.time())}
+    revoke["sig"] = _sign_dict(identity, revoke)
+    return revoke
+
+
+def verify_device_cert(cert: Any, kind: str = "zn-device-v1") -> bool:
+    return (isinstance(cert, dict) and cert.get("kind") == kind and _is_hex(str(cert.get("device", "")), 64)
+            and isinstance(cert.get("at"), int) and cert["at"] <= time.time() + 600
+            and _gossip_identity_ok(str(cert.get("owner", "")), str(cert.get("ed", "")))
+            and _verify_dict(str(cert["ed"]), cert))
+
+
+def linked_devices_of(friend_id: str, certs: list[Any], revokes: list[Any] = (), max_devices: int = DEVICES_MAX) -> set[str]:
+    """The devices linked to *friend_id*: every node joined to it through pairs of certificates (A says B is its
+    device AND B says A is its device), minus pairs either side revoked later. Never *friend_id* itself."""
+    claims: dict[tuple[str, str], int] = {}
+    for cert in certs[:64]:
+        if verify_device_cert(cert):
+            key = (cert["owner"], cert["device"])
+            claims[key] = max(claims.get(key, 0), cert["at"])
+    revoked: dict[tuple[str, str], int] = {}
+    for revoke in revokes[:64]:
+        if verify_device_cert(revoke, "zn-device-revoke-v1"):
+            for key in ((revoke["owner"], revoke["device"]), (revoke["device"], revoke["owner"])):
+                revoked[key] = max(revoked.get(key, 0), revoke["at"])
+    edges: dict[str, set[str]] = {}
+    for (a, b), at in claims.items():
+        back = claims.get((b, a))
+        if back is None or a == b:
+            continue
+        if max(revoked.get((a, b), -1), revoked.get((b, a), -1)) >= min(at, back):
+            continue  # unlinked after (one of) these certificates were made
+        edges.setdefault(a, set()).add(b)
+    found, todo = {friend_id}, [friend_id]
+    while todo and len(found) <= max_devices:
+        for nxt in edges.get(todo.pop(), set()):
+            if nxt not in found:
+                found.add(nxt)
+                todo.append(nxt)
+    found.discard(friend_id)
+    return set(sorted(found)[:max_devices])
+
+
+def device_link_code(onion: str, port: int, node_id: str, token: str) -> str:
+    return f"{DEVICE_LINK_PREFIX}{onion}/{int(port)}/{node_id}/{token}"
+
+
+def parse_device_link_code(code: str) -> Optional[tuple[str, int, str, str]]:
+    parts = str(code or "").strip()[len(DEVICE_LINK_PREFIX):].split("/") \
+        if str(code or "").strip().startswith(DEVICE_LINK_PREFIX) else []
+    if len(parts) != 4 or not parts[1].isdigit() or not _is_hex(parts[2], 64) or not _is_hex(parts[3], 32):
+        return None
+    endpoint = parse_onion_endpoint(f"{parts[0]}:{parts[1]}")
+    if endpoint is None:
+        return None
+    return endpoint[0], endpoint[1], parts[2], parts[3]
+
+
+def clean_synced_row(row: Any) -> Optional[dict[str, Any]]:
+    """A private message copied from your other device: only known fields, validated."""
+    if not isinstance(row, dict) or not _is_hex(str(row.get("id", "")), 32):
+        return None
+    text = clean_chat_text(row.get("text", ""))
+    attach = clean_attachment(row.get("attach")) if row.get("attach") is not None else None
+    if not text and attach is None and not row.get("deleted"):
+        return None
+    try:
+        ts = min(float(row.get("ts", 0)), time.time() + 60)
+    except (TypeError, ValueError):
+        return None
+    out: dict[str, Any] = {"id": str(row["id"]), "mine": bool(row.get("mine")), "ts": ts, "text": text}
+    if attach:
+        out["attach"] = attach
+    reply = clean_reply(row.get("reply"))
+    if reply:
+        out["reply"] = reply
+    if out["mine"] and row.get("status") in ("queued", "sent", "delivered"):
+        out["status"] = row["status"]
+    for key in ("deleted", "edited"):
+        if row.get(key):
+            out[key] = row[key] if key == "edited" and isinstance(row[key], (int, float)) else True
+    with contextlib.suppress(TypeError, ValueError):
+        if int(row.get("ttl", 0) or 0) in (3600, 86400, 604800):
+            out["ttl"] = int(row["ttl"])
+            out["expires"] = float(row.get("expires") or ts + out["ttl"])
+    return out
+
+
+# ---------------------------------------------------------------------------
 # App settings (per profile)
 # ---------------------------------------------------------------------------
 SETTINGS_FILE = "settings.json"
@@ -6873,6 +7187,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "mailbox": True,             # hold sealed letters for friends (and use theirs)
     "notify": True,              # desktop notifications for new messages
     "notify_text": False,        # …showing the message text (off: "New message" only)
+    "notify_sound": "chime",     # sound for a new message: "chime" / "pop" / "off"
+    "quiet_hours": "",           # "22-7" = no sounds or pop-ups from 22:00 to 07:00 ("" = never quiet)
+    "muted_chats": [],           # "friend:<id>" / "group:<id>": no sound or pop-up (unread counts still show)
+    "device_name": "",           # this computer's name among your linked devices ("" = the computer's own name)
+    "my_devices": {},            # node id -> {name, ed, x, onion, port, linked, cert, their_cert}: your other devices
+    "device_revoked": {},        # node id -> when you unlinked it (its old certificates no longer count)
+    "event_reminders": True,     # remind you of group events you said yes/maybe to (15 minutes before + at the start)
+    "reminders_done": [],        # reminders already shown ("<post id>:soon" / ":now")
     "bw_down_kib": 0,            # download limit in KiB/s (0 = unlimited)
     "bw_up_kib": 0,              # upload limit in KiB/s
     "seed_ratio": 0,             # stop seeding a DOWNLOADED file after uploading it this many times (0 = never)
@@ -6910,6 +7232,72 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "group_pins": {},            # group id -> pinned post ids (only on this computer)
     "autostart": False,
 }
+
+
+QUIET_HOURS_CHOICES = (("", "off"), ("22-7", "22:00–07:00"), ("23-8", "23:00–08:00"), ("0-9", "00:00–09:00"),
+                       ("21-9", "21:00–09:00"))
+NOTIFY_SOUNDS = (("chime", "🎐 chime"), ("pop", "🫧 pop"), ("off", "🔇 off"))
+
+
+def quiet_hours_active(spec: str, now: Optional[datetime] = None) -> bool:
+    """Is it quiet time? *spec* is "start-end" in whole hours ("22-7" wraps past midnight; "" = never)."""
+    try:
+        start, end = (int(x) for x in str(spec or "").split("-"))
+    except ValueError:
+        return False
+    if not (0 <= start < 24 and 0 <= end < 24) or start == end:
+        return False
+    hour = (now or datetime.now()).hour
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def notification_wav(kind: str) -> bytes:
+    """A short notification sound, made here (no sound files shipped): "chime" = two soft bell tones, "pop" = one
+    short drop. 16-bit mono WAV."""
+    import wave
+    rate = 22050
+    tones = ((880.0, 0.0, 0.22), (1318.5, 0.11, 0.30)) if kind == "chime" else ((620.0, 0.0, 0.09),)
+    length = int(rate * max(start + dur for _f, start, dur in tones)) + 1
+    samples = [0.0] * length
+    for freq, start, dur in tones:
+        first = int(start * rate)
+        for i in range(int(dur * rate)):
+            t = i / rate
+            bend = 1.0 - 0.35 * t / dur if kind == "pop" else 1.0  # the pop drops in pitch
+            samples[first + i] += math.sin(2 * math.pi * freq * bend * t) * math.exp(-t * (9.0 if kind == "chime" else 30.0))
+    peak = max(abs(x) for x in samples) or 1.0
+    frames = struct.pack(f"<{length}h", *(int(x / peak * 0.45 * 32767) for x in samples))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(frames)
+    return out.getvalue()
+
+
+EVENT_REMIND_BEFORE_S = 15 * 60
+
+
+def due_event_reminders(events: list[dict[str, Any]], me: str, now: float, done: Any) -> list[tuple[str, dict[str, Any], str]]:
+    """Which reminders to show now: (key, event, "soon"/"now") for events *me* said yes or maybe to — 15 minutes
+    before, and when it starts (up to 10 minutes late, e.g. after the computer woke up). Never twice."""
+    done = set(done)
+    due = []
+    for event in events:
+        when = float(event.get("when") or 0)
+        if not when or me not in set(event.get("yes", [])) | set(event.get("maybe", [])):
+            continue
+        if when - EVENT_REMIND_BEFORE_S <= now < when:
+            stage = "soon"
+        elif when <= now < when + 600:
+            stage = "now"
+        else:
+            continue
+        key = f"{event.get('id', '')}:{stage}"
+        if key not in done:
+            due.append((key, event, stage))
+    return due
 
 
 USAGE_FILE = "usage.json"
@@ -8271,7 +8659,8 @@ class ContentDiscovery:
         for group_id in sorted(matched - known):
             group = self._group_manager.get(group_id) if self._group_manager is not None else None
             if self._group_manager is not None:
-                self._group_manager.add_member(group_id, peer.node_id)  # proven with the key: remembered as a member
+                self._group_manager.add_member(  # proven with the key: remembered as a member (with its encryption key)
+                    group_id, peer.node_id, x_key=(getattr(peer, "x_public_raw", b"") or b"").hex())
             self._post_log("net", f"{peer.short_id} is a member of {getattr(group, 'name', group_id[:8])} — group sync enabled.")
             for listener in list(self._group_peer_listeners):
                 listener(group_id, peer)
@@ -12373,6 +12762,8 @@ th {{ color:{COLOR_MUTED}; font-size:12px; font-weight:bold; text-align:left; pa
 .msg-body {{ color:{COLOR_TEXT}; line-height:1.5; white-space:pre-wrap; }}
 .msg-file {{ background-color:{COLOR_BG_PANEL}; border:1px solid {COLOR_BORDER}; padding:8px 12px; margin:4px 0; }}
 .msg-media {{ margin:4px 0; }}
+.gallery-cell {{ display:inline-block; vertical-align:top; width:230px; margin:6px 8px 10px 0; }}
+.gallery-row {{ margin:4px 0 8px 0; }}
 .meme {{ border:1px solid {COLOR_BORDER}; }}
 .emoji {{ vertical-align:middle; }}
 .day {{ color:{COLOR_MUTED}; font-size:11px; text-align:center; margin:16px 0 4px; }}
@@ -13024,7 +13415,7 @@ def legal_html() -> str:
             "app builds with its license texts.</li>"
             "<li><b>Python</b> (PSF License) and <b>Tcl/Tk</b> (BSD-style), <b>cryptography</b> (Apache-2.0 / BSD), "
             "<b>blake3</b> (CC0 / Apache-2.0), <b>tkinterweb</b> and Tkhtml (MIT / BSD), <b>Pillow</b> (MIT-CMU / HPND), "
-            "<b>certifi</b> (MPL-2.0), "
+            "<b>certifi</b> (MPL-2.0), <b>tkinterdnd2</b>/<b>tkdnd</b> (MIT / BSD-style), "
             "<b>pystray</b> on Windows (LGPL-3.0).</li>"
             "<li>Emoji graphics: <b>Twemoji</b> 15.1 — © Twitter, Inc. and other contributors, licensed under "
             "CC-BY 4.0 (creativecommons.org/licenses/by/4.0), resized.</li></ul>"
@@ -13333,6 +13724,8 @@ def _group_page_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
         f'<a href="p2p://group/{gid}/files">🧲 Files</a> · '
         f'<a href="p2p://group/{gid}/chat">💬 Chat</a> · '
         f'<a href="p2p://group/{gid}/forum">📌 Forum</a> · '
+        f'<a href="p2p://group/{gid}/notes">📝 Notes</a> · '
+        f'<a href="p2p://group/{gid}/tasks">✅ Tasks</a> · '
         f'<a href="p2p://group/{gid}/announce">🔄 Re-announce</a> · '
         f'<a href="p2p://group/{gid}/diag">🩺 Diagnostics</a> · '
         f'<a href="p2p://group/{gid}/leave">🚪 Leave group</a></p>',
@@ -14085,6 +14478,103 @@ def _friends_body(ctx: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _chat_tools(chat: str, ctx: dict[str, Any]) -> str:
+    """🔕 mute · 🖼 media · 💾 export — the same for friend chats ("friend:<id>") and group chats ("group:<id>")."""
+    settings = ctx.get("settings")
+    muted = settings is not None and chat in settings.get("muted_chats")
+    key = chat.replace(":", "/", 1)
+    return (f'<a href="p2p://chat/{"unmute" if muted else "mute"}/{key}">{"🔔 unmute" if muted else "🔕 mute"}</a>'
+            f' · <a href="{page_address("media:" + chat)}">🖼 media</a> · <a href="p2p://chat/export/{key}">💾 export</a>')
+
+
+def chat_messages_for(chat: str, ctx: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """("friend:<id>" or "group:<id>") → (the chat's name, its messages as the chat page shows them)."""
+    kind, _, ident = chat.partition(":")
+    if kind == "friend":
+        friends = ctx.get("friends")
+        if friends is None or friends.state(ident) != "friend":
+            return "", []
+        return friends.label(ident), _friend_messages(ident, ctx)
+    groups = ctx.get("groups")
+    group = groups.get(ident) if kind == "group" and groups is not None and hasattr(groups, "get") else None
+    return (group.name, _group_chat_messages(group, ctx)) if group is not None else ("", [])
+
+
+def _media_body(chat: str, ctx: dict[str, Any]) -> tuple[str, str]:
+    """🖼 Every photo, voice message and file ever sent in one chat (newest first)."""
+    name, messages = chat_messages_for(chat, ctx)
+    if not name:
+        return "Media", _html_page("Media", '<p class="empty">This chat isn\'t available.</p>')
+    kind, _, ident = chat.partition(":")
+    scope = f"{kind}/{ident}"
+    back = page_address(f"friend:{ident}" if kind == "friend" else f"group:{ident}:chat")
+    items = [m for m in reversed(messages) if m.get("attach") and not m.get("deleted")]
+    images = [m for m in items if m["attach"].get("image")]
+    voice = [m for m in items if is_voice_attachment(m["attach"])]
+    files = [m for m in items if m not in images and m not in voice]
+
+    def section(title: str, rows: list[dict[str, Any]], grid: bool = False) -> str:
+        if not rows:
+            return ""
+        cells = "".join(
+            f'<div class="{"gallery-cell" if grid else "gallery-row"}">{_attachment_html(m["attach"], ctx, scope)}'
+            f'<span class="muted">{html_escape(m.get("author_label", ""))} · '
+            f'{datetime.fromtimestamp(float(m.get("ts") or 0)).strftime("%d %b %Y %H:%M")}</span></div>' for m in rows)
+        return f"<h3>{title} ({len(rows)})</h3>" + cells
+
+    total = sum(int(m["attach"].get("size") or 0) for m in items)
+    body = (f'<p><a href="{back}">← back to the chat</a> · {len(items)} item(s) · '
+            f'{html_escape(format_bytes(total))}</p>'
+            + (section("🖼 Photos & images", images, grid=True) + section("🎤 Voice messages", voice)
+               + section("📎 Files", files)
+               if items else '<p class="empty">Nothing has been shared in this chat yet.</p>'))
+    title = f"🖼 {name}"
+    return title, _html_page(title, body)
+
+
+def export_chat_html(name: str, messages: list[dict[str, Any]], exported_at: Optional[datetime] = None) -> str:
+    """A chat as one self-contained, readable HTML file (no scripts, no external images; files listed by name)."""
+    when = (exported_at or datetime.now()).strftime("%d %B %Y %H:%M")
+    rows: list[str] = []
+    last_day = ""
+    for m in messages:
+        stamp = datetime.fromtimestamp(float(m.get("ts") or 0))
+        day = stamp.strftime("%A, %d %B %Y")
+        if day != last_day:
+            rows.append(f"<h2>{html_escape(day)}</h2>")
+            last_day = day
+        if m.get("deleted"):
+            text = "<i>(deleted)</i>"
+        else:
+            text = html_escape(m.get("text") or "").replace("\n", "<br>")
+            attach = m.get("attach")
+            if attach:
+                text += (("<br>" if text else "") + f'<span class="file">📎 {html_escape(attach.get("name", ""))} '
+                         f'({html_escape(format_bytes(int(attach.get("size") or 0)))})</span>')
+            if m.get("edited"):
+                text += ' <span class="meta">(edited)</span>'
+        rows.append(f'<p><span class="meta">{stamp.strftime("%H:%M")}</span> <b>{html_escape(m.get("author_label", ""))}'
+                    f"</b>: {text}</p>")
+    return ("<!doctype html><html><head><meta charset=\"utf-8\">"
+            f"<title>ZeroNode chat — {html_escape(name)}</title><style>"
+            "body{font-family:sans-serif;max-width:760px;margin:2em auto;padding:0 1em;color:#222;line-height:1.45}"
+            "h1{font-size:1.4em}h2{font-size:1em;color:#666;border-bottom:1px solid #ddd;margin-top:1.6em}"
+            ".meta{color:#888;font-size:.85em}.file{color:#555}</style></head><body>"
+            f"<h1>💬 {html_escape(name)}</h1><p class=\"meta\">Exported from ZeroNode on {html_escape(when)} · "
+            f"{len(messages)} message(s). This file is NOT encrypted.</p>" + "".join(rows) + "</body></html>")
+
+
+def export_chat_text(name: str, messages: list[dict[str, Any]]) -> str:
+    lines = [f"ZeroNode chat — {name}", ""]
+    for m in messages:
+        stamp = datetime.fromtimestamp(float(m.get("ts") or 0)).strftime("%Y-%m-%d %H:%M")
+        text = "(deleted)" if m.get("deleted") else (m.get("text") or "")
+        if not m.get("deleted") and m.get("attach"):
+            text += f" [file: {m['attach'].get('name', '')}]"
+        lines.append(f"[{stamp}] {m.get('author_label', '')}: {text}")
+    return "\n".join(lines) + "\n"
+
+
 def _friend_chat_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
     friends = ctx.get("friends")
     if friends is None or friends.state(node_id) != "friend":
@@ -14106,7 +14596,8 @@ def _friend_chat_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
             f'<p>{state} · '
             + (f'<span style="color:{COLOR_SUCCESS}">✔ verified</span>' if verified else
                f'<a href="{page_address("verify:" + node_id)}">🔐 verify</a>')
-            + f' · <a href="p2p://dm/{node_id}/search">🔍 search</a> · <a href="{page_address("introduce:" + node_id)}">🤝 introduce</a>'
+            + f' · <a href="p2p://dm/{node_id}/search">🔍 search</a> · {_chat_tools("friend:" + node_id, ctx)}'
+            f' · <a href="{page_address("introduce:" + node_id)}">🤝 introduce</a>'
             f' · <a href="p2p://friend/rename/{node_id}">rename</a> · '
             f'<a href="{page_address("peer:" + node_id)}">peer details</a> · '
             f'<a href="p2p://friend/remove/{node_id}">remove friend</a></p>')
@@ -14168,6 +14659,85 @@ def _verify_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
     return title, _html_page(title, body)
 
 
+def _board_state(group: "GroupRecord", ctx: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    groups = ctx.get("groups")
+    log = groups.log(group.group_id) if (groups is not None and hasattr(groups, "log")) else None
+    moderators = set(group_chat_state(group, groups)["moderators"])
+    return group_board(log.posts("board") if log is not None else [], moderators, group.banned)
+
+
+def _member_label(node_id: str, ctx: dict[str, Any]) -> str:
+    if node_id == str(ctx.get("node_id", "")):
+        return "you"
+    friends = ctx.get("friends")
+    if friends is not None and friends.is_friend(node_id):
+        return friends.label(node_id)
+    return node_id[:8] + "…"
+
+
+def _group_notes_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
+    gid = group.group_id
+    notes = sorted(_board_state(group, ctx)["notes"].values(), key=lambda n: -n["at"])
+    rows = "".join(
+        f'<tr><td><a href="{page_address(f"group:{gid}:note:{n["id"]}")}"><b>{html_escape(n["title"])}</b></a></td>'
+        f'<td class="muted">{html_escape(_member_label(n["by"], ctx))} · {_ago(n["at"])}</td>'
+        f'<td class="muted">{n["revisions"]} version{"s" if n["revisions"] != 1 else ""}</td></tr>' for n in notes)
+    return (f'<p><a href="p2p://group/{gid}/note_new">＋ New note</a> · <a href="p2p://group/{gid}/tasks">✅ Tasks</a> · '
+            f'<a href="p2p://group/{gid}/chat">💬 Chat</a></p>'
+            '<p class="muted">Shared notes everyone in the group can read and edit — plans, lists, how-tos, a group '
+            "wiki. Encrypted for members only; they never disappear with the chat.</p>"
+            + (f"<table><tr><th>Note</th><th>Last edit</th><th></th></tr>{rows}</table>" if notes else
+               '<p class="empty">No notes yet.</p>'))
+
+
+def _group_note_view(group: "GroupRecord", ctx: dict[str, Any], note_id: str) -> str:
+    gid = group.group_id
+    note = _board_state(group, ctx)["notes"].get(note_id)
+    if note is None:
+        return f'<p class="empty">This note was deleted (or hasn\'t arrived yet). <a href="p2p://group/{gid}/notes">All notes</a></p>'
+    me = str(ctx.get("node_id", ""))
+    may_delete = me == note["creator"] or me in group_chat_state(group, ctx.get("groups"))["moderators"]
+    return (f'<p><a href="p2p://group/{gid}/notes">← all notes</a> · <a href="p2p://group/{gid}/note_edit/{note_id}">✏ edit</a>'
+            + (f' · <a href="p2p://group/{gid}/note_delete/{note_id}">🗑 delete</a>' if may_delete else "")
+            + f'</p><h2>{html_escape(note["title"])}</h2><div class="card-body">{format_forum_text(note["body"])}</div>'
+            f'<p class="muted">Started by {html_escape(_member_label(note["creator"], ctx))} · last edited by '
+            f'{html_escape(_member_label(note["by"], ctx))} {_ago(note["at"])} · {note["revisions"]} version(s)</p>')
+
+
+def _group_tasks_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
+    gid = group.group_id
+    tasks = sorted(_board_state(group, ctx)["tasks"].values(), key=lambda t: t["created"])
+    me = str(ctx.get("node_id", ""))
+    moderators = set(group_chat_state(group, ctx.get("groups"))["moderators"])
+    columns = [c for c, _label in BOARD_COLUMNS]
+    cells = []
+    for col, label in BOARD_COLUMNS:
+        cards = []
+        for task in (t for t in tasks if t["col"] == col):
+            index = columns.index(col)
+            moves = " ".join(
+                f'<a href="p2p://group/{gid}/task_move/{task["id"]}/{columns[i]}">{arrow}</a>'
+                for i, arrow in ((index - 1, "◀"), (index + 1, "▶")) if 0 <= i < len(columns))
+            manage = me == task["creator"] or me in moderators
+            who = (f'👤 {html_escape(_member_label(task["who"], ctx))}' if task["who"] else '<span class="muted">nobody yet</span>')
+            if not task["who"]:
+                who += f' · <a href="p2p://group/{gid}/task_assign/{task["id"]}/me">take it</a>'
+            elif task["who"] == me or manage:
+                who += f' · <a href="p2p://group/{gid}/task_assign/{task["id"]}/none">release</a>'
+            cards.append(f'<div class="card"><b>{html_escape(task["title"])}</b><br>{who}<br>'
+                         f'<span class="card-actions">{moves}'
+                         + (f' · <a href="p2p://group/{gid}/task_rename/{task["id"]}">rename</a> · '
+                            f'<a href="p2p://group/{gid}/task_delete/{task["id"]}">delete</a>' if manage else "")
+                         + "</span></div>")
+        count = sum(1 for t in tasks if t["col"] == col)
+        cells.append(f'<td style="vertical-align:top;width:33%"><h3>{label} ({count})</h3>'
+                     + ("".join(cards) or '<p class="muted">—</p>') + "</td>")
+    return (f'<p><a href="p2p://group/{gid}/task_new">＋ New task</a> · <a href="p2p://group/{gid}/notes">📝 Notes</a> · '
+            f'<a href="p2p://group/{gid}/chat">💬 Chat</a></p>'
+            '<p class="muted">The group\'s to-do list: anyone can add a task, take it, and move it along with ◀ ▶.</p>'
+            f'<table style="width:100%"><tr>{"".join(cells)}</tr></table>')
+
+
 def _group_chat_body(group: "GroupRecord", ctx: dict[str, Any], find: str = "") -> str:
     gid = group.group_id
     messages = _group_chat_messages(group, ctx)
@@ -14180,7 +14750,8 @@ def _group_chat_body(group: "GroupRecord", ctx: dict[str, Any], find: str = "") 
     head = (f'<p class="muted">Encrypted to group members only · '
             f'<a href="p2p://group/{gid}/refresh_posts">🔄 sync</a> · '
             f'<a href="p2p://group/{gid}/files">🧲 files</a> · <a href="p2p://gchat/{gid}/search">🔍 search</a> · '
-            f'<a href="p2p://gchat/{gid}/poll">📊 poll</a> · <a href="p2p://gchat/{gid}/event">📅 event</a></p>'
+            f'<a href="p2p://gchat/{gid}/poll">📊 poll</a> · <a href="p2p://gchat/{gid}/event">📅 event</a> · '
+            f'{_chat_tools("group:" + gid, ctx)}</p>'
             f'<p class="muted">⏱ Disappearing messages: {ttl_links}'
             + ("" if me in state["moderators"] else " (the owner or an admin sets this)") + "</p>"
             + '<p class="muted">✍ Who can write: ' + " · ".join(
@@ -14528,6 +15099,18 @@ def _privacy_extras(ctx: dict[str, Any]) -> str:
         _switch_row(ctx, "notify", "🔔 Desktop notifications"),
         _switch_row(ctx, "notify_text", "🔔 …show the message text",
                     "Off = only \"New private message\": your computer's notification history keeps no chat text."),
+        ("🔊 Sound", " · ".join(
+            f"<b>{label}</b>" if value == (settings.get("notify_sound") if settings is not None else "chime") else
+            f'<a href="p2p://set/notify_sound/{value}">{label}</a>' for value, label in NOTIFY_SOUNDS)
+            + '<br><span class="muted">for new messages and mentions. Each chat can be muted on its own (🔕 at the top '
+              "of the chat).</span>"),
+        _switch_row(ctx, "event_reminders", "📅 Event reminders",
+                    "15 minutes before, and when it starts — for group events you answered “yes” or “maybe” to."),
+        ("🌙 Quiet hours", " · ".join(
+            f"<b>{label}</b>" if value == (settings.get("quiet_hours") if settings is not None else "") else
+            f'<a href="p2p://set/quiet_hours/{value or "off"}">{label}</a>' for value, label in QUIET_HOURS_CHOICES)
+            + '<br><span class="muted">no sounds or pop-ups at night; messages still arrive and the unread counts '
+              "still show.</span>"),
         ("🌉 Tor bridges", bridge_links + '<br><span class="muted">For networks that block Tor. Used from the next start '
                           "(or restart Tor below).</span>"),
     )
@@ -14558,6 +15141,32 @@ def _privacy_extras(ctx: dict[str, Any]) -> str:
     )
 
 
+def _devices_section(ctx: dict[str, Any]) -> str:
+    """📱 Your devices: link this computer with your others (same friends, chats and groups on each)."""
+    settings = ctx.get("settings")
+    devices = dict(settings.get("my_devices")) if settings is not None else {}
+    online = ctx.get("online", set())
+    rows = "".join(
+        f'<tr><td>📱 <b>{html_escape(d.get("name") or nid[:8])}</b></td><td>'
+        + (f'<span style="color:{COLOR_SUCCESS}">● online</span>' if nid in online else '<span class="muted">○ offline</span>')
+        + f'</td><td class="muted">{"linked " + _ago(d["linked"]) if d.get("linked") else "linked through another device"}'
+        f'</td><td><a href="p2p://device/unlink/{nid}">unlink</a></td></tr>' for nid, d in devices.items())
+    code = str(ctx.get("device_code", ""))
+    code_html = (f'<div class="card"><b>Link code</b> (works once, for 10 minutes — copied to the clipboard):<br>'
+                 f'<span class="mono">{html_escape(code)}</span><br><span class="muted">On your other device: ⚙ Settings → '
+                 "Identity → “Link this computer to my other device” and paste it. Then confirm here.</span></div>"
+                 if code else "")
+    return ("<h3>📱 Your devices</h3><p>Use ZeroNode on several computers as the same person: linked devices share "
+            "your friends, private chats and groups, and your friends see one contact. Each device keeps its own keys "
+            f"(nothing secret is copied). This one is <b>{html_escape(str(ctx.get('device_name', '')))}</b> "
+            '(<a href="p2p://device/rename">rename</a>).</p>'
+            + (f"<table>{rows}</table>" if rows else '<p class="muted">No other devices linked yet.</p>') + code_html
+            + _link_list((("＋ Link a new device (show a code)", "p2p://device/new"),
+                          ("🔗 Link this computer to my other device (enter a code)…", "p2p://device/join")))
+            + '<p class="muted">Only link computers that are yours: a linked device can read and send your private '
+              "messages. Unlinking stops it at once for you and your friends.</p>")
+
+
 def _identities_section(ctx: dict[str, Any]) -> str:
     current = str(ctx.get("profile_home", ""))
     rows = []
@@ -14567,7 +15176,8 @@ def _identities_section(ctx: dict[str, Any]) -> str:
                     f'<td class="mono">{html_escape(str(path))}</td><td>'
                     + ("in use" if here else f'<a href="p2p://identity/switch/{quote(str(path), safe="")}">switch to it</a>')
                     + "</td></tr>")
-    return ("<h3>Identities</h3><p>Separate identities never share keys, friends or chats — for example one for a "
+    devices_html = _devices_section(ctx)
+    return (devices_html + "<h3>Identities</h3><p>Separate identities never share keys, friends or chats — for example one for a "
             "public website and one for your friends. Switching restarts ZeroNode.</p>"
             "<table>" + "".join(rows) + "</table>" + _link_list((("＋ New identity…", "p2p://identity/new"),))
             + "<h3>Full backup</h3><p>Your identity, friends, private chats, groups (keys and chats), settings, websites "
@@ -14884,6 +15494,8 @@ def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
                           + (" ✔" if friends.verified(f["node_id"]) else "") + "</li>" for f in others)
                 + "</ul>" + ("" if others else '<p class="empty">You have no other friends to introduce yet.</p>'))
         return title, _html_page(title, body)
+    if iid.startswith("media:"):
+        return _media_body(iid[len("media:"):], ctx)
     if iid.startswith("friend:"):
         parts = iid.split(":", 3)
         if len(parts) == 4 and parts[2] == "find":
@@ -14943,6 +15555,15 @@ def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
             if sub.startswith("chat:find:"):
                 title = f"🔍 {g.name}: {sub[len('chat:find:'):]}"
                 return title, _html_page(title, _group_chat_body(g, ctx, find=sub[len("chat:find:"):]))
+            if sub == "notes":
+                title = f"📝 Notes · {g.name}"
+                return title, _html_page(title, _group_notes_body(g, ctx))
+            if sub.startswith("note:"):
+                title = f"📝 Note · {g.name}"
+                return title, _html_page(title, _group_note_view(g, ctx, sub[len("note:"):]))
+            if sub == "tasks":
+                title = f"✅ Tasks · {g.name}"
+                return title, _html_page(title, _group_tasks_body(g, ctx))
             if sub == "forum":
                 title = f"FORUM · {g.name}"
                 return title, _html_page(title, _group_forum_body(g, ctx))
@@ -15099,6 +15720,8 @@ def address_to_page(address: str) -> Optional[str]:
     if kind == "friend" and len(parts) >= 4 and _is_hex(parts[1], 64) and parts[2] == "find":
         return page
     if kind == "site" and len(parts) == 2 and re.fullmatch(r"[a-z0-9-]{1,48}", parts[1]):
+        return page
+    if kind == "media" and len(parts) == 3 and parts[1] in ("friend", "group") and _is_hex(parts[2], 64):
         return page
     if kind == "group" and len(parts) >= 2 and _is_hex(parts[1], 64):
         return page
@@ -15818,7 +16441,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.session.roam_policy = self._roam_allowed
         self.session.on_desync = self._on_session_desync
         self.session.on_dialed = lambda address, peer: (
-            self.runtime.submit(self._apply_pending_friend(peer, address)) if address in self._pending_friend_addrs else None)
+            self.runtime.submit(self._apply_pending_friend(peer, address)) if address in self._pending_friend_addrs else
+            self._send_device_link(peer, address) if address in self._pending_device_links else None)
         self.transfers.lane_for = self._lane_for
         self.session.set_data_handler(self._dispatch_data)
         # Downloads interrupted in an earlier run (partial file + resume state on disk).
@@ -15848,6 +16472,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._update_checking = False
         self._dm_sent_at: dict[str, float] = {}           # message id -> last send (re-send if unconfirmed)
         self._pending_friend_addrs: dict[str, str] = {}   # "host:port" -> name: send a friend request on connect
+        self._device_tokens: dict[str, float] = {}         # link codes we showed: token -> expires (one use each)
+        self._pending_device_links: dict[str, str] = {}    # "host:port" -> token: link to that device once connected
         self.settings = AppSettings(ZERONODE_HOME)
         self._reveal_until = 0.0
         self._reveal_token = ""
@@ -16038,6 +16664,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if self._updates_enabled:
             self.runtime.submit(self._update_loop())
 
+        self.after(800, self._enable_drag_and_drop)  # drop files on the window (if tkinterdnd2 is there)
+
         # Land on Home.
         self.tree.selection_set(HOME_PAGE)
         self.tree.focus(HOME_PAGE)
@@ -16048,6 +16676,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             with contextlib.suppress(tk.TclError):
                 self.bind_all(sequence, self._note_activity, add="+")
         self.after(15_000, self._autolock_check)
+        self.after(20_000, self._event_reminder_check)
         self.after(self.LIVE_REFRESH_MS, self._live_refresh)
         # Don't redraw under the mouse while text is being selected / something is being clicked.
         with contextlib.suppress(tk.TclError):
@@ -16366,8 +16995,32 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         sent = self.discovery.gossip_post(group_id, envelope)
         if sent:
             self._post_log("net", f"Gossiped message to {sent} peer(s).")
+            return
+        mailed = self._mail_group_post(group_id, envelope)
+        if mailed:
+            self._post_log("net", f"📮 No other member is online — sealed copies were left with {mailed} friend(s) for "
+                                  "members who are offline; they pass it on to the group when they connect.")
         else:
-            self._post_log("err", "Saved locally, but no authenticated peers to send to — connect a peer first.")
+            self._post_log("sys", "Saved — no other member is online right now; they get it when you're both online.")
+
+    def _mail_group_post(self, group_id: str, envelope: dict[str, Any]) -> int:
+        """Nobody else in the group is online: seal the post for the few members seen most recently and leave it with
+        online friends (they can't read it, and only learn "something from you for X"). The first of those members
+        to come online passes it on to the rest of the group. Returns how many friends hold copies."""
+        group = self.groups.get(group_id)
+        if group is None or not self.settings.get("mailbox"):
+            return 0
+        banned = set(group.banned)
+        members = sorted(((nid, m) for nid, m in group.members.items()
+                          if nid != self.node_id and nid not in banned and _is_hex(str(m.get("x", "")), 64)),
+                         key=lambda kv: -float(kv[1].get("seen", 0)))[:GROUP_MAIL_RECIPIENTS]
+        holders = 0
+        post_id = str(envelope.get("id", ""))
+        for nid, member in members:
+            payload = {"type": "group_post", "group": group_id, "env": envelope}
+            mail_id = hashlib.sha256(f"gpost:{group_id}:{post_id}:{nid}".encode()).hexdigest()[:32]
+            holders = max(holders, self._mail_out(nid, payload, mail_id, x_hex=str(member["x"])))
+        return holders
 
     async def _gossip_policy_task(self, group_id: str, envelope: dict[str, Any]) -> None:
         self.groups.gov_remember(group_id, envelope)
@@ -17368,6 +18021,32 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         with contextlib.suppress(tk.TclError):
             self.after(15_000, self._autolock_check)
 
+    def _event_reminder_check(self) -> None:
+        """Every minute: remind of group events you said yes/maybe to (sound + pop-up, unless quiet or muted)."""
+        try:
+            if self.settings.get("event_reminders"):
+                ctx = self._page_context()
+                done = list(self.settings.get("reminders_done"))
+                for group in self.groups.all():
+                    events = [dict(m["event"], id=m["id"]) for m in _group_chat_messages(group, ctx)
+                              if m.get("event") and not m.get("deleted")]
+                    for key, event, stage in due_event_reminders(events, self.node_id, time.time(), done):
+                        done.append(key)
+                        when = datetime.fromtimestamp(float(event["when"])).strftime("%H:%M")
+                        text = (f"📅 “{event['title']}” starts {'at ' + when if stage == 'soon' else 'now'}"
+                                + (f" — {event['where']}" if event.get("where") else "") + f" ({group.name})")
+                        self.log("ok", text)
+                        if not self._notify_quiet(f"group:{group.group_id}"):
+                            self._notify_bell()
+                            if self.settings.get("notify"):
+                                self._desktop_notify(f"ZeroNode — {group.name}", text)
+                if len(done) != len(self.settings.get("reminders_done")):
+                    self.settings.set("reminders_done", done[-300:])
+        except Exception as exc:  # noqa: BLE001 - a reminder problem must never stop the timer
+            self._post_log("muted", f"Event reminders: {exc}")
+        with contextlib.suppress(tk.TclError):
+            self.after(60_000, self._event_reminder_check)
+
     def _lock_now(self) -> None:
         """Hide everything behind a lock screen; the network keeps running. Unlock with the profile password."""
         if self._locked:
@@ -17561,7 +18240,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     # ------------------------------------------------------------------
     SOCIAL_TYPES = ("friend_request", "friend_accept", "friend_remove", "friend_ack", "dm", "dm_ack", "node_info",
                     "dm_settings", "mail_deposit", "mail_held", "mail", "mail_ack", "dm_op", "dm_op_ack", "friend_intro",
-                    "typing", "dm_read", "update_required")
+                    "typing", "dm_read", "update_required", "device_link", "device_linked", "device_sync",
+                    "device_dms", "device_dm", "devices", "device_unlink")
+    DEVICE_TYPES = ("device_link", "device_linked", "device_sync", "device_dms", "device_dm", "devices", "device_unlink")
+    # Private-chat messages a friend's linked device may send in the friend's name
+    ALIASED_TYPES = ("dm", "dm_ack", "typing", "dm_read", "dm_settings", "dm_op", "dm_op_ack")
 
     def _handle_social(self, message: dict[str, Any], peer: PeerRecord) -> bool:
         """Friend requests and private messages (asyncio thread). Returns True if consumed."""
@@ -17572,8 +18255,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         name = clean_display_name(message.get("name", ""))
         if self.friends.state(nid) in ("friend", "outgoing", "incoming") and len(getattr(peer, "x_public_raw", b"")) == 32:
             self.friends.set_keys(nid, peer.ed_public_raw.hex(), peer.x_public_raw.hex())
+        if kind in self.DEVICE_TYPES:
+            self._handle_device(kind, message, peer)
+            return True
+        if kind in self.ALIASED_TYPES and not self.friends.is_friend(nid):
+            nid = self.friends.device_owner(nid) or nid  # a friend's other device: the same chat
         if kind in self.MAIL_TYPES:
-            self._handle_mail(kind, message, peer)
+            self._handle_mail(kind, message, peer, nid)
             return True
         if kind == "node_info":
             features = message.get("features")
@@ -17664,6 +18352,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 if attach and (attach.get("image") or is_voice_attachment(attach)) and attach["size"] <= MEME_AUTO_FETCH_MAX:
                     self._fetch_private(peer, attach)
                 self._notify_message(nid, row)
+                self._device_copy(nid, row)
         elif kind == "dm_ack":
             msg_id = str(message.get("id", ""))
             if not (_is_hex(msg_id, 32) and self.friends.set_status(nid, msg_id, "delivered")):
@@ -17678,8 +18367,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     # ------------------------------------------------------------------
     MAIL_TYPES = ("mail_deposit", "mail_held", "mail", "mail_ack", "dm_op", "dm_op_ack")
 
-    def _handle_mail(self, kind: str, message: dict[str, Any], peer: PeerRecord) -> None:
-        nid = peer.node_id
+    def _handle_mail(self, kind: str, message: dict[str, Any], peer: PeerRecord, as_id: str = "") -> None:
+        nid = as_id or peer.node_id
         if kind == "mail_deposit":
             to, mail_id = str(message.get("to", "")), str(message.get("id", ""))
             try:
@@ -17722,9 +18411,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             else:
                 self.session.send_to_peer(peer, {"type": "mail_ack", "sender": sender, "id": mail_id})
             inner = open_mail(self.identity, envelope)
-            if inner is None or inner["from"] != sender or not self.friends.is_friend(sender):
+            if inner is None or inner["from"] != sender:
                 return
             msg = inner["msg"]
+            if msg.get("type") == "group_post":  # a group post left for us while nobody else in the group was online
+                self._receive_mailed_group_post(sender, msg)
+                return
+            if not self.friends.is_friend(sender):
+                sender = self.friends.device_owner(sender)  # a friend's linked device
+                if not sender:
+                    return
             if msg.get("type") == "dm":
                 row = self.friends.add_incoming(sender, msg)
                 if row is not None and row.get("attach") and isinstance(msg.get("inline"), str):
@@ -17749,6 +18445,21 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         elif kind == "dm_op_ack":
             self.friends.op_done(nid, str(message.get("op_id", "")))
 
+    def _receive_mailed_group_post(self, sender: str, msg: dict[str, Any]) -> None:
+        """Only the author's own post, for a group we're in, from someone not banned — then checked exactly like a
+        post that arrived from a member (signature + group key). Passed on to the members online now."""
+        group_id, envelope = str(msg.get("group", "")), msg.get("env")
+        if not isinstance(envelope, dict) or str(envelope.get("author", "")) != sender or self.groups.get(group_id) is None \
+                or self.groups.is_banned(group_id, sender):
+            return
+        log = self.groups.log(group_id)
+        if log is not None and log.has(str(envelope.get("id", ""))):
+            return
+        if self.groups.ingest_post(group_id, envelope):
+            self.discovery.gossip_post(group_id, envelope)
+            self._post_log("ok", f"📮 A group message from {sender[:10]}… arrived through a friend while they were offline.")
+            self._on_group_post(group_id)
+
     def _deliver_mail(self, peer: PeerRecord) -> None:
         """A peer connected: hand over every letter we hold for them."""
         for item in self.mailbox.for_recipient(peer.node_id):
@@ -17757,11 +18468,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 message.update(group=item["group"], part=item["part"], parts=item["parts"])
             self.session.send_to_peer(peer, message)
 
-    def _mail_out(self, friend_id: str, payload: dict[str, Any], mail_id: str) -> int:
-        """Leave a sealed copy of *payload* with up to MAIL_HOLDERS friends who are online. Returns how many."""
+    def _mail_out(self, friend_id: str, payload: dict[str, Any], mail_id: str, x_hex: str = "") -> int:
+        """Leave a sealed copy of *payload* with up to MAIL_HOLDERS friends who are online. Returns how many.
+        *friend_id* is usually a friend; a group member's encryption key can be given as *x_hex*."""
         if not self.settings.get("mailbox"):
             return 0
-        _ed, x_hex = self.friends.keys(friend_id)
+        if not x_hex:
+            _ed, x_hex = self.friends.keys(friend_id)
         if not x_hex:
             return 0  # we never met them since keys were recorded: nothing to seal for
         holders = [p for p in self.peers.all()
@@ -18082,6 +18795,347 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     # ------------------------------------------------------------------
     # Settings actions, password vault, panic wipe, identities, stealth, background, welcome
     # ------------------------------------------------------------------
+    # -- linked devices -----------------------------------------------------------------------------------
+    def _device_name(self) -> str:
+        return clean_display_name(self.settings.get("device_name")) or clean_display_name(platform.node()) or "This computer"
+
+    def _handle_device_action(self, segments: list[str]) -> bool:
+        """p2p://device/{new,join,rename,unlink/<id>} (Tk thread)."""
+        from tkinter import messagebox, simpledialog
+        action = segments[0]
+        if action == "new":
+            onion = self.tor.onion_address or ""
+            if not onion:
+                self.log("err", "Wait until ZeroNode is online (Tor) — the other device connects to this one through Tor.")
+                return True
+            if len(self.settings.get("my_devices")) >= DEVICES_MAX:
+                self.log("err", f"At most {DEVICES_MAX} linked devices.")
+                return True
+            token = self._new_device_token()
+            code = device_link_code(onion, TOR_VIRTUAL_PORT, self.node_id, token)
+            self._device_code = (code, time.time() + DEVICE_LINK_TTL_S)
+            self._copy_to_clipboard(code)
+            self.log("ok", "📱 Link code copied — enter it on your other device within 10 minutes, then confirm here.")
+            self._reload_current_page()
+        elif action == "join":
+            code = simpledialog.askstring("Link to my other device", "Paste the link code from your other device "
+                                          "(⚙ Settings → Identity → Link a new device):", parent=self)
+            parsed = parse_device_link_code(code or "")
+            if parsed is None:
+                if code:
+                    self.log("err", "That isn't a ZeroNode link code (it starts with zn://link/).")
+                return True
+            host, port, node, token = parsed
+            if node == self.node_id:
+                self.log("err", "That's this computer's own code — enter it on the OTHER device.")
+                return True
+            self._join_device(host, port, node, token)
+            self.log("ok", "📱 Connecting to your other device through Tor — confirm the link there when it asks.")
+        elif action == "rename":
+            name = simpledialog.askstring("This device's name", "Name for this computer (your other devices and your "
+                                          "own lists show it):", initialvalue=self._device_name(), parent=self)
+            if name is not None:
+                self.settings.set("device_name", clean_display_name(name))
+                self._reload_current_page()
+        elif action == "unlink" and len(segments) > 1 and segments[1] in self.settings.get("my_devices"):
+            device = segments[1]
+            name = self.settings.get("my_devices")[device].get("name") or device[:8]
+            if messagebox.askyesno("Unlink device", f"Unlink “{name}”? It stops receiving your messages, and your "
+                                   "friends stop treating it as you.", parent=self):
+                self.runtime.call_in_loop(self._unlink_device, device)
+                self.after(400, self._reload_current_page)
+        return True
+
+    def _new_device_token(self) -> str:
+        token = secrets.token_hex(16)
+        now = time.time()
+        self._device_tokens = {t: e for t, e in self._device_tokens.items() if e > now}
+        self._device_tokens[token] = now + DEVICE_LINK_TTL_S
+        return token
+
+    def _join_device(self, host: str, port: int, node: str, token: str) -> None:
+        address = f"{host}:{port}"
+        self._pending_device_links[address] = token
+        for peer in self.peers.all():
+            if peer.node_id == node and peer.state == "authenticated":
+                self.runtime.call_in_loop(self._send_device_link, peer, peer.address)
+                self._pending_device_links[peer.address] = token
+                break
+        else:
+            self._connect_to_peer(host, port)
+
+    def _store_device(self, node_id: str, name: str, peer: Optional[PeerRecord], mine: Optional[dict[str, Any]],
+                      theirs: Optional[dict[str, Any]], onion: str = "", port: int = TOR_VIRTUAL_PORT,
+                      certs: Optional[list[Any]] = None) -> None:
+        devices = dict(self.settings.get("my_devices"))
+        entry = dict(devices.get(node_id) or {})
+        entry.update(name=clean_display_name(name)[:40] or entry.get("name") or node_id[:8])
+        if mine is not None and theirs is not None:
+            entry.update(cert=mine, their_cert=theirs, linked=time.time())
+        if certs:
+            entry["certs"] = [c for c in certs if verify_device_cert(c)][:16]
+        if onion and parse_onion_endpoint(f"{onion}:{port}") is not None:
+            entry.update(onion=onion, port=int(port))
+            if self.known_peers is not None:
+                self.known_peers.remember(node_id, onion, int(port))
+        devices[node_id] = entry
+        self.settings.set("my_devices", devices)
+        revoked = dict(self.settings.get("device_revoked"))
+        if revoked.pop(node_id, None) is not None:
+            self.settings.set("device_revoked", revoked)
+        ed = peer.ed_public_raw.hex() if peer is not None else ""
+        x = peer.x_public_raw.hex() if peer is not None and len(getattr(peer, "x_public_raw", b"")) == 32 else ""
+        self.friends.merge_friend(node_id, {"state": "friend", "name": "📱 " + entry["name"], "ed": ed, "x": x})
+
+    def _send_device_link(self, peer: PeerRecord, address: str = "") -> None:
+        """We're connected to the device whose code was entered: ask it to link (asyncio thread)."""
+        token = self._pending_device_links.pop(address or peer.address, None)
+        if token is None:
+            return
+        self._device_asked = (peer.node_id, time.time() + DEVICE_LINK_TTL_S)
+        self.session.send_to_peer(peer, {"type": "device_link", "token": token, "name": self._device_name(),
+                                         "cert": make_device_cert(self.identity, peer.node_id),
+                                         "onion": self.tor.onion_address or "", "port": TOR_VIRTUAL_PORT})
+
+    def _confirm_device_link(self, peer: PeerRecord, name: str, cert: dict[str, Any], onion: str, port: int) -> None:
+        from tkinter import messagebox
+        code = safety_code(self.node_id, peer.node_id)
+        ok = messagebox.askyesno(
+            "Link a device", f"Link “{name or peer.node_id[:8]}” as one of YOUR devices?\n\nIt will get your friends, "
+            "private chats and groups, and can send messages as you.\n\nOnly say yes if you just entered this "
+            f"computer's link code there. Both screens show this code:\n{code[:23]}", parent=self)
+        self.runtime.call_in_loop(self._finish_device_link, peer, name, cert, onion, port, ok)
+
+    def _finish_device_link(self, peer: PeerRecord, name: str, cert: dict[str, Any], onion: str, port: int, ok: bool) -> None:
+        if not ok:
+            self.session.send_to_peer(peer, {"type": "device_linked", "ok": False})
+            self._post_log("sys", "Device link declined.")
+            return
+        mine = make_device_cert(self.identity, peer.node_id)
+        self._store_device(peer.node_id, name, peer, mine, cert, onion, port)
+        self.session.send_to_peer(peer, {"type": "device_linked", "ok": True, "cert": mine, "name": self._device_name(),
+                                         "onion": self.tor.onion_address or "", "port": TOR_VIRTUAL_PORT})
+        self._after_device_change(peer)
+        self._post_log("ok", f"📱 Linked “{name}” — your friends, chats and groups are being copied to it.")
+
+    def _after_device_change(self, device_peer: Optional[PeerRecord] = None) -> None:
+        if device_peer is not None:
+            self._device_full_sync(device_peer)
+        for peer in self.peers.all():  # friends learn at once (the rest when they next connect)
+            if peer.state == "authenticated" and peer.node_id not in self.settings.get("my_devices") and \
+                    (self.friends.is_friend(peer.node_id) or self.friends.device_owner(peer.node_id)):
+                self._send_device_list(peer)
+        self.runtime.post_to_ui(self._refresh_friend_tree)
+        self.runtime.post_to_ui(self._reload_current_page)
+
+    def _unlink_device(self, device: str) -> None:
+        devices = dict(self.settings.get("my_devices"))
+        if devices.pop(device, None) is None:
+            return
+        self.settings.set("my_devices", devices)
+        revoked = dict(self.settings.get("device_revoked"))
+        revoked[device] = make_device_revoke(self.identity, device)
+        self.settings.set("device_revoked", dict(list(revoked.items())[-64:]))
+        peer = self.peers.get(device)
+        if peer is not None:
+            self.session.send_to_peer(peer, {"type": "device_unlink", "revoke": revoked[device]})
+        self._after_device_change()
+        self._post_log("sys", "📱 Device unlinked — it no longer gets your messages, and friends stop treating it as you.")
+
+    def _device_certs(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        certs: list[dict[str, Any]] = []
+        for entry in self.settings.get("my_devices").values():
+            certs += [c for c in (entry.get("cert"), entry.get("their_cert")) if isinstance(c, dict)]
+            certs += [c for c in entry.get("certs") or [] if isinstance(c, dict)]
+        return certs[:64], [r for r in self.settings.get("device_revoked").values() if isinstance(r, dict)][:64]
+
+    def _send_device_list(self, peer: PeerRecord) -> None:
+        certs, revokes = self._device_certs()
+        if certs or revokes:
+            self.session.send_to_peer(peer, {"type": "devices", "certs": certs, "revokes": revokes})
+
+    def _device_copy(self, friend_id: str, row: dict[str, Any]) -> None:
+        """A private message was sent or received here: your other devices that are online get a copy (any thread)."""
+        devices = self.settings.get("my_devices")
+        if not devices or friend_id in devices:
+            return
+        clean = clean_synced_row(row)
+        if clean is None:
+            return
+        for device in devices:
+            peer = self.peers.get(device)
+            if peer is not None and peer.state == "authenticated":
+                self.runtime.call_in_loop(self.session.send_to_peer, peer,
+                                          {"type": "device_dm", "friend": friend_id, "row": clean})
+
+    def _device_full_sync(self, peer: PeerRecord) -> None:
+        """Everything another of your devices should have: friends (+ how to reach them), groups, your other
+        devices, a few settings, then the recent private messages of every chat (asyncio thread)."""
+        devices = self.settings.get("my_devices")
+        friends = [{"node_id": f["node_id"], "state": f["state"], "name": f.get("name", ""), "ed": f.get("ed", ""),
+                    "x": f.get("x", ""), "verified": f.get("verified", "")}
+                   for f in self.friends.all() if f["state"] in ("friend", "blocked")
+                   and f["node_id"] not in devices and f["node_id"] != peer.node_id]
+        onions = {f["node_id"]: o for f in friends for o in [self._onion_for_node(f["node_id"])] if o}
+        groups = [build_group_join_uri(g.name, g.secret.hex(), g.salt.hex(), g.owner, g.secret_epoch)
+                  for g in self.groups.all() if not self.groups.is_banned(g.group_id, self.node_id)]
+        others = {nid: {"name": d.get("name", ""), "onion": d.get("onion", ""), "port": d.get("port", TOR_VIRTUAL_PORT),
+                        "certs": [c for c in (d.get("cert"), d.get("their_cert"), *(d.get("certs") or [])) if c]}
+                  for nid, d in devices.items() if nid != peer.node_id}
+        self.session.send_to_peer(peer, {
+            "type": "device_sync", "friends": friends[:500], "onions": onions, "groups": groups[:200], "devices": others,
+            "settings": {"bookmarks": self.settings.get("bookmarks"), "muted_chats": self.settings.get("muted_chats")}})
+        for friend in friends:
+            if friend["state"] != "friend":
+                continue
+            rows = [r for r in (clean_synced_row(m) for m in self.friends.messages(friend["node_id"])[-DEVICE_SYNC_DMS:]) if r]
+            for start in range(0, len(rows), DEVICE_SYNC_BATCH):
+                self.session.send_to_peer(peer, {"type": "device_dms", "friend": friend["node_id"],
+                                                 "rows": rows[start:start + DEVICE_SYNC_BATCH]})
+
+    def _handle_device(self, kind: str, message: dict[str, Any], peer: PeerRecord) -> None:
+        """Linked-device messages (asyncio thread)."""
+        nid = peer.node_id
+        devices = self.settings.get("my_devices")
+        if kind == "device_link":
+            expires = self._device_tokens.pop(str(message.get("token", "")), 0.0)
+            cert = message.get("cert")
+            if expires < time.time() or not verify_device_cert(cert) or cert["owner"] != nid or \
+                    cert["device"] != self.node_id or cert["ed"] != peer.ed_public_raw.hex():
+                self.session.send_to_peer(peer, {"type": "device_linked", "ok": False})
+                self._post_log("err", "A device tried to link with an expired or wrong code — ignored.")
+                return
+            with contextlib.suppress(TypeError, ValueError):
+                self.runtime.post_to_ui(self._confirm_device_link, peer, clean_display_name(message.get("name", "")),
+                                        cert, str(message.get("onion", "")), int(message.get("port", TOR_VIRTUAL_PORT)))
+        elif kind == "device_linked":
+            asked = getattr(self, "_device_asked", None)
+            cert = message.get("cert")
+            if asked is None or asked[0] != nid or asked[1] < time.time():
+                return
+            self._device_asked = None
+            if not message.get("ok"):
+                self._post_log("err", "The other device didn't confirm the link.")
+                return
+            if not verify_device_cert(cert) or cert["owner"] != nid or cert["device"] != self.node_id:
+                return
+            with contextlib.suppress(TypeError, ValueError):
+                self._store_device(nid, clean_display_name(message.get("name", "")), peer,
+                                   make_device_cert(self.identity, nid), cert, str(message.get("onion", "")),
+                                   int(message.get("port", TOR_VIRTUAL_PORT)))
+                self._post_log("ok", f"📱 Linked with “{clean_display_name(message.get('name', ''))}” — copying your "
+                                     "friends, chats and groups both ways.")
+                self._after_device_change(peer)
+        elif kind == "devices":
+            certs = [c for c in message.get("certs") or [] if isinstance(c, dict)][:64]
+            revokes = [r for r in message.get("revokes") or [] if isinstance(r, dict)][:64]
+            nodes = {c.get("owner") for c in certs} | {c.get("device") for c in certs} | {nid}
+            for friend_id in [n for n in nodes if isinstance(n, str) and self.friends.is_friend(n) and n not in devices]:
+                if friend_id == nid or nid in linked_devices_of(friend_id, certs, revokes):
+                    before = set(self.friends.devices_of(friend_id))
+                    after = self.friends.learn_devices(friend_id, certs, revokes)
+                    if after != before:
+                        self._post_log("muted", f"{self.friends.label(friend_id)} uses {len(after) + 1} linked devices.")
+                        self.runtime.post_to_ui(self._social_changed, friend_id)
+        elif nid not in devices:
+            return  # everything below only comes from YOUR devices
+        elif kind == "device_unlink":
+            revoke = message.get("revoke")
+            if verify_device_cert(revoke, "zn-device-revoke-v1") and revoke["owner"] == nid and revoke["device"] == self.node_id:
+                remaining = dict(devices)
+                remaining.pop(nid, None)
+                self.settings.set("my_devices", remaining)
+                self._post_log("sys", f"📱 “{devices[nid].get('name', '')}” unlinked this computer.")
+                self._after_device_change()
+        elif kind == "device_sync":
+            added = 0
+            onions = message.get("onions") if isinstance(message.get("onions"), dict) else {}
+            for entry in (message.get("friends") or [])[:500]:
+                if isinstance(entry, dict) and entry.get("node_id") not in (self.node_id, *devices) and \
+                        self.friends.merge_friend(str(entry.get("node_id", "")), entry):
+                    added += 1
+                    endpoint = parse_onion_endpoint(str(onions.get(entry.get("node_id"), "")))
+                    if endpoint is not None and self.known_peers is not None:
+                        self.known_peers.remember(str(entry["node_id"]), *endpoint)
+                        if added <= 10:
+                            self.runtime.submit(self._connect_task(endpoint[0], endpoint[1], quiet=True))
+            have = {g.group_id for g in self.groups.all()}
+            new_groups = []
+            for uri in (message.get("groups") or [])[:200]:
+                gid = group_id_from_join_uri(uri) if isinstance(uri, str) else ""
+                if gid and gid not in have:
+                    new_groups.append(str(uri))
+            for uri in new_groups:
+                self.runtime.post_to_ui(self._join_group_core, uri)
+            for other, info in (message.get("devices") or {}).items():
+                if isinstance(info, dict) and _is_hex(str(other), 64) and other != self.node_id and \
+                        other not in self.settings.get("device_revoked") and len(self.settings.get("my_devices")) < DEVICES_MAX:
+                    certs = [c for c in info.get("certs") or [] if isinstance(c, dict)]
+                    if other in linked_devices_of(nid, certs):  # really linked to the device telling us
+                        with contextlib.suppress(TypeError, ValueError):
+                            self._store_device(other, str(info.get("name", "")), None, None, None,
+                                               str(info.get("onion", "")), int(info.get("port", TOR_VIRTUAL_PORT)), certs)
+            theirs = message.get("settings") if isinstance(message.get("settings"), dict) else {}
+            marks = list(self.settings.get("bookmarks"))
+            urls = {b.get("url") for b in marks}
+            marks += [b for b in theirs.get("bookmarks") or [] if isinstance(b, dict) and b.get("url") not in urls
+                      and parse_site_url(str(b.get("url", ""))) is not None][:100]
+            self.settings.set("bookmarks", marks[:200])
+            muted = list(dict.fromkeys(list(self.settings.get("muted_chats"))
+                                       + [m for m in theirs.get("muted_chats") or [] if isinstance(m, str)][:500]))
+            self.settings.set("muted_chats", muted[:500])
+            if added or new_groups:
+                self._post_log("ok", f"📱 From “{devices[nid].get('name', '')}”: {added} friend(s), {len(new_groups)} group(s).")
+            self.runtime.post_to_ui(self._refresh_friend_tree)
+        elif kind in ("device_dms", "device_dm"):
+            friend_id = str(message.get("friend", ""))
+            rows = message.get("rows") if kind == "device_dms" else [message.get("row")]
+            if not isinstance(rows, list) or friend_id in devices:
+                return
+            if self.friends.merge_rows(friend_id, rows):
+                if kind == "device_dm":
+                    row = clean_synced_row(rows[0])
+                    if row is not None and not row["mine"]:
+                        self._notify_message(friend_id, row)
+                self.runtime.post_to_ui(self._social_changed, friend_id)
+
+    def _handle_chat_tool(self, segments: list[str]) -> bool:
+        """p2p://chat/{mute,unmute,export}/{friend,group}/<id> (Tk thread)."""
+        action, kind, ident = segments
+        if kind not in ("friend", "group") or not _is_hex(ident, 64):
+            return True
+        chat = f"{kind}:{ident}"
+        if action in ("mute", "unmute"):
+            muted = [c for c in self.settings.get("muted_chats") if c != chat]
+            if action == "mute":
+                muted.append(chat)
+            self.settings.set("muted_chats", muted[-500:])
+            self.log("sys", "🔕 Muted — no sound or pop-up from this chat (unread counts still show)." if action == "mute"
+                     else "🔔 Unmuted.")
+            self._reload_current_page()
+        elif action == "export":
+            self._export_chat(chat)
+        return True
+
+    def _export_chat(self, chat: str) -> None:
+        from tkinter import filedialog
+        name, messages = chat_messages_for(chat, self._page_context())
+        if not name:
+            return
+        safe = sanitize_filename(f"ZeroNode chat - {name} - {datetime.now():%Y-%m-%d}", "ZeroNode chat")
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Export the chat (the file is NOT encrypted)", initialfile=safe + ".html",
+            defaultextension=".html", filetypes=[("Web page", "*.html"), ("Plain text", "*.txt")])
+        if not path:
+            return
+        text = export_chat_text(name, messages) if path.lower().endswith(".txt") else export_chat_html(name, messages)
+        try:
+            Path(path).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            self.log("err", f"Couldn't save the chat: {exc}")
+            return
+        self.log("ok", f"💾 Saved {len(messages)} message(s) to {path} — that file isn't encrypted; keep it somewhere safe.")
+
     def _handle_set_action(self, segments: list[str]) -> bool:
         """p2p://set/<key>/<value> (Tk thread)."""
         key = segments[0]
@@ -18108,6 +19162,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             value = "" if raw == "none" else raw
         elif key == "theme" and raw in ("dark", "light"):
             value = raw
+        elif key == "notify_sound" and raw in dict(NOTIFY_SOUNDS):
+            value = raw
+            if raw != "off":
+                self._play_sound(raw)  # let them hear it
+        elif key == "quiet_hours" and (raw in dict(QUIET_HOURS_CHOICES) or raw == "off"):
+            value = "" if raw == "off" else raw
         elif key == "language" and raw in LANGUAGES:
             value = raw
         else:
@@ -19225,20 +20285,92 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return parse_collection(Path(path).read_bytes()[:4 * 1024 * 1024])
         return None
 
+    def _share_folder_async(self, folder: Path) -> None:
+        def _work() -> None:
+            try:
+                listing = self._share_collection(folder)
+                self._post_log("ok", f"📦 '{folder.name}' is shared as one item — others see it under 📁 Files "
+                                     f"(code {listing[:12]}…).")
+            except (OSError, ValueError) as exc:
+                self._post_log("err", f"Couldn't share the folder: {exc}")
+        threading.Thread(target=_work, name="zeronode-collection", daemon=True).start()
+
+    # -- drag & drop (needs the optional tkinterdnd2 package; bundled in the app builds) ------------
+    def _enable_drag_and_drop(self) -> None:
+        """Let files be dropped on the window: into the open chat, a group's files, or shared (after asking)."""
+        if getattr(self, "headless", False) or getattr(self, "_dnd_ready", False):
+            return
+        try:
+            from tkinterdnd2 import TkinterDnD
+            TkinterDnD._require(self)  # loads the tkdnd extension into this Tk
+        except Exception:  # noqa: BLE001 - not installed or not loadable: no drag & drop, everything else works
+            return
+        self._dnd_ready = True
+        command = self.register(self._on_drop)
+
+        def register(widget: tk.Misc) -> None:
+            with contextlib.suppress(tk.TclError):
+                self.tk.call("tkdnd::drop_target", "register", widget._w, ("DND_Files",))
+                self.tk.call("bind", widget._w, "<<Drop:DND_Files>>", f"{command} %D")
+            for child in widget.winfo_children():
+                register(child)
+        register(self)
+
+    def _on_drop(self, data: str) -> str:
+        """tkdnd calls this with the dropped paths (a Tcl list). Returns the drop action for the source program."""
+        with contextlib.suppress(Exception):
+            paths = [Path(p) for p in self.tk.splitlist(data) if p][:50]
+            if paths:
+                self.after_idle(self._handle_dropped, paths)  # out of the drop event (the other program waits for it)
+        return "copy"
+
+    def _handle_dropped(self, paths: list[Path]) -> None:
+        from tkinter import messagebox
+        files = [p for p in paths if p.is_file()]
+        folders = [p for p in paths if p.is_dir()]
+        page = self._current_iid or ""
+        target = self._composer_target()
+        if target is not None:  # an open chat: send the files there
+            if folders:
+                self.log("muted", "Folders can't be sent into a chat — share them from 📁 Files (📦 Share a folder).")
+            if not files:
+                return
+            name = self.friends.label(target[1]) if target[0] != "group" else \
+                getattr(self.groups.get(target[1]), "name", "the group")
+            if not messagebox.askyesno("Send files", f"Send {len(files)} file(s) to {name}?\n\n"
+                                       + "\n".join(p.name for p in files[:8]) + ("\n…" if len(files) > 8 else ""),
+                                       parent=self):
+                return
+            caption = clean_chat_text(self._composer_value())
+            self._composer_reset()
+            for path in files:
+                self._send_chat_file(target[0], target[1], path, caption)
+                caption = ""
+            return
+        group_id = page.split(":")[1] if page.startswith("group:") and page.count(":") >= 1 else ""
+        group = self.groups.get(group_id) if group_id else None
+        where = f"with the members of '{group.name}'" if group is not None else "publicly, with everyone on ZeroNode"
+        what = ", ".join([f"{len(files)} file(s)"] * bool(files) + [f"{len(folders)} folder(s)"] * bool(folders))
+        if not what or not messagebox.askyesno(
+                "Share", f"Share {what} {where}?\n\n" + "\n".join(p.name for p in (files + folders)[:8])
+                + "\n\n(Metadata such as GPS and author names is removed first.)", parent=self):
+            return
+        for path in files:
+            self._queue_share(path, group_id=group.group_id if group is not None else None)
+        for folder in folders:
+            if group is not None:
+                self.log("muted", f"'{folder.name}': folders are shared publicly only — drop its files to share them "
+                                  "with the group.")
+            else:
+                self._share_folder_async(folder)
+
     def _handle_collection_action(self, segments: list[str]) -> bool:
         action = segments[0] if segments else ""
         cid = segments[1] if len(segments) > 1 else ""
         if action == "new" and filedialog is not None:
             folder = filedialog.askdirectory(title="Share a whole folder (as one item)", parent=self)
             if folder:
-                def _work() -> None:
-                    try:
-                        listing = self._share_collection(Path(folder))
-                        self._post_log("ok", f"📦 '{Path(folder).name}' is shared as one item — others see it under 📁 Files "
-                                             f"(code {listing[:12]}…).")
-                    except (OSError, ValueError) as exc:
-                        self._post_log("err", f"Couldn't share the folder: {exc}")
-                threading.Thread(target=_work, name="zeronode-collection", daemon=True).start()
+                self._share_folder_async(Path(folder))
             return True
         coll = self._collection(cid) if _is_hex(cid, 64) else None
         if coll is None:
@@ -19591,9 +20723,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return True
 
     def _visible_online(self) -> set[str]:
-        """Peers connected right now that don't hide their presence (invisible mode)."""
-        return {p.node_id for p in self.peers.all()
-                if p.state == "authenticated" and not self._peer_info.get(p.node_id, {}).get("invisible")}
+        """Peers connected right now that don't hide their presence (invisible mode). A friend counts as online when
+        any of its linked devices is."""
+        online = {p.node_id for p in self.peers.all()
+                  if p.state == "authenticated" and not self._peer_info.get(p.node_id, {}).get("invisible")}
+        return online | {owner for owner in map(self.friends.device_owner, online) if owner}
 
     def _send_presence(self) -> None:
         for peer in self.peers.all():
@@ -19660,9 +20794,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             info["tauth"] = self._client_auth_key()[1]
         return info
 
+    def _notify_quiet(self, chat: str = "") -> bool:
+        """No sound and no pop-up now: quiet hours, or this chat is muted. (Unread counts still show.)"""
+        return quiet_hours_active(self.settings.get("quiet_hours")) or (bool(chat) and chat in self.settings.get("muted_chats"))
+
     def _notify_message(self, sender: str, row: dict[str, Any]) -> None:
         """Desktop notification for a new private message (any thread). Hook — see _desktop_notify."""
         if self._current_iid == f"friend:{sender}" and self._window_active():
+            return
+        if self._notify_quiet(f"friend:{sender}"):
             return
         self.runtime.post_to_ui(self._notify_bell)
         if self.settings.get("notify"):
@@ -19673,6 +20813,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         """Best effort, never through the network: notify-send / osascript / PowerShell toast."""
         if getattr(self, "headless", False):
             return  # test nodes never pop up notifications
+        if quiet_hours_active(self.settings.get("quiet_hours")):
+            return  # quiet hours: nothing pops up (unread counts still show)
 
         def _run() -> None:
             with contextlib.suppress(Exception):
@@ -19718,7 +20860,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return True
 
     def _flush_friend(self, peer: PeerRecord) -> None:
-        """On (re)connect: resend a pending friend request and every undelivered message."""
+        """On (re)connect: resend a pending friend request and every undelivered message (also to a friend's linked
+        device: it hands them on to the friend's other devices)."""
         state = self.friends.state(peer.node_id)
         if state == "outgoing":
             self.session.send_to_peer(peer, self._friend_request_msg(peer.node_id))
@@ -19726,12 +20869,27 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             for row in self.friends.undelivered(peer.node_id):
                 self._send_dm_row(peer, row)
             self._send_ops(peer, force=True)
+        elif self.friends.device_owner(peer.node_id):
+            owner = self.friends.device_owner(peer.node_id)
+            for row in self.friends.undelivered(owner):
+                self._send_dm_row(peer, row, owner)
 
-    def _send_dm_row(self, peer: PeerRecord, row: dict[str, Any]) -> None:
+    def _send_dm_row(self, peer: PeerRecord, row: dict[str, Any], friend_id: str = "") -> None:
         self.session.send_to_peer(peer, self._dm_payload(row))
         if row.get("status") == "queued":
-            self.friends.set_status(peer.node_id, row["id"], "sent")
+            self.friends.set_status(friend_id or peer.node_id, row["id"], "sent")
         self._dm_sent_at[row["id"]] = time.monotonic()
+
+    def _friend_peer(self, friend_id: str) -> Optional[PeerRecord]:
+        """The friend's connection — or one of its linked devices' when only that one is online."""
+        peer = self.peers.get(friend_id)
+        if peer is not None and peer.state == "authenticated":
+            return peer
+        for device in self.friends.devices_of(friend_id):
+            other = self.peers.get(device)
+            if other is not None and other.state == "authenticated":
+                return other
+        return peer
 
     def _resend_unconfirmed(self) -> None:
         """Every keepalive round: re-send private messages a connected friend hasn't confirmed
@@ -19740,23 +20898,26 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.runtime.post_to_ui(self._reload_current_page)
         now = time.monotonic()
         for peer in self.peers.all():
-            if not self.friends.is_friend(peer.node_id):
-                continue
-            for row in self.friends.undelivered(peer.node_id):
+            friend_id = peer.node_id if self.friends.is_friend(peer.node_id) else self.friends.device_owner(peer.node_id)
+            if not friend_id or (friend_id != peer.node_id and self.peers.get(friend_id) is not None):
+                continue  # (a friend's device only stands in while the friend itself isn't connected)
+            for row in self.friends.undelivered(friend_id):
                 if now - self._dm_sent_at.get(row["id"], -1e9) >= 45.0:
-                    self._send_dm_row(peer, row)
-            self._send_ops(peer)
+                    self._send_dm_row(peer, row, friend_id)
+            if friend_id == peer.node_id:
+                self._send_ops(peer)
         self._mail_pending()
 
     async def _deliver_dm(self, friend_id: str, row: dict[str, Any]) -> None:
-        peer = self.peers.get(friend_id)
+        self._device_copy(friend_id, row)  # your other devices show it in the same chat
+        peer = self._friend_peer(friend_id)
         if peer is None:
             held = self._mail_out(friend_id, self._mail_dm_payload(friend_id, row), row["id"])
             self._post_log("muted", f"{self.friends.label(friend_id)} is offline — "
                            + (f"📮 the message was left (sealed) with {held} friend(s) who'll hand it over, and is "
                               "also sent directly when you meet." if held else "the message is saved and sent when they connect."))
         else:
-            self._send_dm_row(peer, row)
+            self._send_dm_row(peer, row, friend_id)
         self.runtime.post_to_ui(self._social_changed, friend_id)
 
     def _fetch_private(self, peer: PeerRecord, attach: dict[str, Any]) -> None:
@@ -19854,8 +21015,39 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._update_title_unread()
 
     def _notify_bell(self) -> None:
-        with contextlib.suppress(tk.TclError):
-            self.bell()
+        """The new-message sound (Tk thread): the chosen sound, or nothing when it's off or quiet time."""
+        sound = self.settings.get("notify_sound")
+        if sound == "off" or quiet_hours_active(self.settings.get("quiet_hours")):
+            return
+        self._play_sound(sound if sound in dict(NOTIFY_SOUNDS) else "chime")
+
+    def _play_sound(self, kind: str) -> None:
+        """Play a notification sound without blocking (at most one every 2 s); the system bell if nothing can play it."""
+        if getattr(self, "headless", False) or time.monotonic() - getattr(self, "_sound_at", -10.0) < 2.0:
+            return
+        self._sound_at = time.monotonic()
+
+        def _run() -> None:
+            try:
+                data = notification_wav(kind)
+                if sys.platform == "win32":
+                    import winsound
+                    winsound.PlaySound(data, winsound.SND_MEMORY)
+                    return
+                path = ZERONODE_HOME / "sounds" / f"{kind}.wav"
+                if not path.is_file() or path.read_bytes() != data:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                players = (["afplay"],) if sys.platform == "darwin" else (["pw-play"], ["paplay"], ["aplay", "-q"])
+                for player in players:
+                    if shutil.which(player[0]):
+                        subprocess.run([*player, str(path)], timeout=5, check=False,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        return
+            except Exception:  # noqa: BLE001 - a sound must never break anything
+                pass
+            self.runtime.post_to_ui(lambda: self.bell())
+        threading.Thread(target=_run, name="zeronode-sound", daemon=True).start()
 
     def _update_title_unread(self) -> None:
         unread = self.friends.total_unread()
@@ -21698,6 +22890,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             # it is a member too (see _sync_group_with_peer) — non-members never see group traffic.
             self.discovery.send_membership_proofs(peer)
             self.session.send_to_peer(peer, self._node_info())
+            if peer.node_id in self.settings.get("my_devices"):
+                self._device_full_sync(peer)  # one of YOUR devices: friends, chats, groups, a few settings
+            elif self.friends.is_friend(peer.node_id) or self.friends.device_owner(peer.node_id):
+                self._send_device_list(peer)  # so friends treat all your devices as you
             self._deliver_mail(peer)  # sealed letters friends left with us for this peer
             self._deliver_grants(peer)  # approved group join requests
             self._deliver_backup(peer)  # our encrypted backup, if this friend was offline when we made it
@@ -21905,7 +23101,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             if post.seen_at <= since:
                 continue
             newest = max(newest, post.seen_at)
-            if post.author == me or post.author in group.banned:
+            if post.author == me or post.author in group.banned or post.kind == "board":
                 continue
             if post.kind == "chat":
                 if "op" in decode_chat_extra(post.text):
@@ -21939,8 +23135,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         latest = found[-1]
         who = self.friends.label(latest["author"]) if self.friends.is_friend(latest["author"]) else latest["author"][:10] + "…"
         self.log("ok", f"🔔 {who} {'replied to you' if latest['why'] == 'reply' else 'mentioned you'} in '{group.name}'.")
-        self._notify_bell()
-        if self.settings.get("notify"):
+        if not self._notify_quiet(f"group:{group.group_id}"):
+            self._notify_bell()
+        if self.settings.get("notify") and not self._notify_quiet(f"group:{group.group_id}"):
             body = latest["text"][:120] if self.settings.get("notify_text") else "Open 🔔 Mentions to read it"
             self._desktop_notify(f"ZeroNode — {who} in {group.name}", body)
         self._refresh_friend_tree()
@@ -22403,6 +23600,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             "seeding": {"enabled": self.site_seeds.enabled, "copies": len(self.site_seeds.copies()),
                         "bytes": self.site_seeds.total_bytes()},
             "contact": contact_link(onion_now, TOR_VIRTUAL_PORT, self.friends.profile_name) if onion_now else "",
+            "device_name": self._device_name(),
+            "device_code": (self._device_code[0] if getattr(self, "_device_code", None)
+                            and self._device_code[1] > time.time() else ""),
             "friends": self.friends,
             "online": self._visible_online(),
             "typing": {n for n, t in self._typing_seen.items() if time.monotonic() - t < 7.0},
@@ -22735,6 +23935,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return self._handle_gchat_action(segments)
         if action == "set" and segments:
             return self._handle_set_action(segments)
+        if action == "chat" and len(segments) == 3:
+            return self._handle_chat_tool(segments)
+        if action == "device" and segments:
+            return self._handle_device_action(segments)
         if action == "vault" and segments:
             return self._handle_vault_action(segments)
         if action == "identity" and segments:
@@ -23041,6 +24245,77 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if len(self._onion_dial_at) == before:
             self._post_log("sys", "No new .onion peers to dial (all known PEX peers connected or recently tried).")
 
+    def _board_post(self, group: "GroupRecord", summary: str, note: Optional[dict[str, Any]] = None,
+                    task: Optional[dict[str, Any]] = None) -> bool:
+        body = encode_board_body(summary, note=note, task=task)
+        if len(body.encode("utf-8")) > GROUP_POST_MAX_BYTES:
+            self.log("err", "That's too long for one note — split it into two.")
+            return False
+        envelope = self.groups.make_post(self.identity, group.group_id, "board", body)
+        if envelope is None:
+            return False
+        self.runtime.submit(self._gossip_post_task(group.group_id, envelope))
+        self.after(200, self._reload_current_page)
+        return True
+
+    def _handle_board_action(self, group: "GroupRecord", sub: str, args: list[str]) -> None:
+        """Notes and the task board (Tk thread): p2p://group/<gid>/note_new, note_edit/<id>, task_move/<id>/<col> …"""
+        from tkinter import messagebox, simpledialog
+        gid = group.group_id
+        target = args[0] if args and _is_hex(args[0], 64) else ""
+        board = _board_state(group, self._page_context())
+        if sub in ("note_new", "note_edit"):
+            note = board["notes"].get(target) if sub == "note_edit" else None
+            if (sub == "note_edit" and note is None) or PostComposer is None:
+                return
+            dialog = PostComposer(self, group.name, editing=True)
+            dialog.title("Edit the note" if note else "New note")
+            if note is not None:
+                dialog.set_values(title=note["title"], body=note["body"])
+            self.wait_window(dialog)
+            result = dialog.result
+            if not result:
+                return
+            title = clean_chat_text(result.get("title", ""))[:NOTE_MAX_TITLE]
+            text = str(result.get("body", ""))
+            if not title:
+                self.log("err", "A note needs a title.")
+                return
+            if len(text.encode("utf-8")) > NOTE_MAX_BYTES:
+                self.log("err", f"A note can hold about {NOTE_MAX_BYTES:,} bytes of text — split it into two notes.")
+                return
+            note_id = target or secrets.token_hex(32)
+            if self._board_post(group, f"📝 {'updated' if note else 'wrote'} the note “{title}”",
+                                note={"id": note_id, "op": "save", "title": title, "body": text}):
+                self._load_page(f"group:{gid}:note:{note_id}")
+        elif sub == "note_delete" and target in board["notes"]:
+            title = board["notes"][target]["title"]
+            if messagebox.askyesno("Delete note", f"Delete the note “{title}” for everyone in the group?", parent=self):
+                if self._board_post(group, f"🗑 deleted the note “{title}”", note={"id": target, "op": "delete"}):
+                    self._load_page(f"group:{gid}:notes")
+        elif sub == "task_new":
+            title = simpledialog.askstring("New task", "What needs doing?", parent=self)
+            title = clean_chat_text(title or "")[:TASK_MAX_TITLE]
+            if title:
+                self._board_post(group, f"✅ added the task “{title}”",
+                                 task={"id": secrets.token_hex(32), "op": "add", "title": title})
+        elif target in board["tasks"]:
+            task = board["tasks"][target]
+            if sub == "task_move" and len(args) > 1 and args[1] in dict(BOARD_COLUMNS):
+                self._board_post(group, f"✅ moved “{task['title']}” to {dict(BOARD_COLUMNS)[args[1]]}",
+                                 task={"id": target, "op": "move", "col": args[1]})
+            elif sub == "task_assign" and len(args) > 1 and args[1] in ("me", "none"):
+                who = self.node_id if args[1] == "me" else ""
+                self._board_post(group, f"✅ {'took' if who else 'released'} “{task['title']}”",
+                                 task={"id": target, "op": "assign", "who": who})
+            elif sub == "task_rename":
+                title = simpledialog.askstring("Rename task", "New name:", initialvalue=task["title"], parent=self)
+                title = clean_chat_text(title or "")[:TASK_MAX_TITLE]
+                if title and title != task["title"]:
+                    self._board_post(group, f"✅ renamed a task to “{title}”", task={"id": target, "op": "rename", "title": title})
+            elif sub == "task_delete" and messagebox.askyesno("Delete task", f"Delete “{task['title']}”?", parent=self):
+                self._board_post(group, f"🗑 deleted the task “{task['title']}”", task={"id": target, "op": "delete"})
+
     def _handle_group_action(self, segments: list[str], parsed) -> bool:
         """Handle p2p://group/<gid>/… in-app links. Returns ``True`` if handled."""
         if segments and segments[0] == "ticket":  # a limited invite link
@@ -23060,6 +24335,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return True
         if sub == "chat":
             self._load_page(f"group:{gid}:chat")
+            return True
+        if sub in ("notes", "tasks"):
+            self._load_page(f"group:{gid}:{sub}")
+            return True
+        if sub.startswith(("note_", "task_")):
+            self._handle_board_action(group, sub, segments[2:])
             return True
         if sub == "forum":
             if len(segments) >= 3 and segments[2] in ("new", "best", "top", "old"):
@@ -24801,8 +26082,24 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
     _open_content = _copy_to_clipboard = _media_ready = _begin_tor_install = _prompt_update = _noop
     _build_sidebar = _noop
 
+    def _confirm_device_link(self, peer: PeerRecord, name: str, cert: dict[str, Any], onion: str, port: int) -> None:
+        # No window to ask in: the operator made the (one-time, 10-minute) code with the "device_code" command.
+        self.runtime.call_in_loop(self._finish_device_link, peer, name, cert, onion, port, True)
+
     # -- commands (run on the node's main thread, like clicks in the GUI) -------
     def command(self, cmd: str, a: dict[str, Any]) -> Any:
+        if cmd == "device_code":
+            return {"token": self._new_device_token(), "node_id": self.node_id}
+        if cmd == "device_join":
+            self._join_device(str(a["host"]), int(a["port"]), str(a["node_id"]), str(a["token"]))
+            return True
+        if cmd == "devices":
+            return sorted(self.settings.get("my_devices"))
+        if cmd == "device_unlink":
+            self.runtime.call_in_loop(self._unlink_device, str(a["node_id"]))
+            return True
+        if cmd == "groups":
+            return sorted(g.group_id for g in self.groups.all())
         if cmd == "info":
             return {"node_id": self.node_id, "port": self._tcp_listen_port,
                     "onion": self.tor.onion_address or "", "tor": bool(self.stats.tor_available)}
@@ -26061,6 +27358,57 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("mailbox: when A and B meet, A sees ✓✓ delivered", bool(wait(lambda: any(
             m["text"] == "sealed letter via a friend" and m.get("status") == "delivered"
             for m in A.call("messages", node_id=B.node_id)), 30)))
+
+        # 9b. Linked devices: L becomes A's second computer (a laptop) — it gets A's friends, chats and groups, and B (A's friend)
+        #     treats L as A: a message from L lands in A's chat on B, and B's reply reaches A's other device too.
+        nodes["L"] = L = _LiveNode("L", root / "L", tor)
+        L.start()
+        code = A.call("device_code")
+        L.call("device_join", token=code["token"], node_id=code["node_id"], **A.addr())
+        linked_ok = wait(lambda: L.node_id in A.call("devices") and A.node_id in L.call("devices"), 30)
+        step("linked devices: L links to A with A's one-time code (each signs the other)", bool(linked_ok))
+        got_friend = wait(lambda: any(f["node_id"] == B.node_id and f["state"] == "friend" for f in L.call("friends")), 30)
+        got_history = wait(lambda: "hi A, got it" in texts("L", "B"), 30)
+        got_groups = wait(lambda: set(A.call("groups")) <= set(L.call("groups")), 30)
+        step("linked devices: L gets A's friends, private chat history and groups", bool(got_friend and got_history and got_groups),
+             f"friend={bool(got_friend)} history={bool(got_history)} groups={bool(got_groups)}")
+        if not connected("L", "B"):
+            L.call("connect", **B.addr())
+        wait(lambda: connected("L", "B") and connected("B", "L"), 30)
+        L.call("chat", kind="friend", id=B.node_id, text="from A's second computer")
+        step("linked devices: B shows L's message in A's chat (one person, two computers)",
+             bool(wait(lambda: "from A's second computer" in texts("B", "A"), 30)))
+        step("linked devices: A's own chat history gets the message sent on L",
+             bool(wait(lambda: "from A's second computer" in texts("A", "B"), 30)))
+        L.call("device_unlink", node_id=A.node_id)
+        A.call("device_unlink", node_id=L.node_id)
+        unlinked = wait(lambda: L.node_id not in A.call("devices") and A.node_id not in L.call("devices"), 20)
+        L.call("chat", kind="friend", id=B.node_id, text="after unlinking")
+        time.sleep(3 * slow)
+        step("linked devices: after unlinking, B no longer accepts L as A", bool(unlinked) and "after unlinking" not in texts("B", "A"))
+        L.stop()
+
+        # 9c. Offline delivery in a group (B and C are its members now — A left it): B is offline, so C's post is
+        #     sealed for B and left with A (C's friend, not in the group); B gets it from A while C is offline.
+        C.call("connect", **A.addr())
+        wait(lambda: connected("A", "C") and connected("C", "A"), 20)
+        B.stop()
+        time.sleep(1)
+        before_mail = A.call("mailbox")
+        C.call("chat", kind="group", id=gid, text="group post while B is away")
+        step("group mailbox: with no other member online, C's group post is left (sealed) with A",
+             bool(wait(lambda: A.call("mailbox") > before_mail, 20)), f"A holds {A.call('mailbox')} letter(s)")
+        C.stop()
+        B.start()
+        B.call("connect", **A.addr())
+        step("group mailbox: B comes back and gets the group post from A while C is offline", bool(wait(
+            lambda: any(p["text"] == "group post while B is away" for p in B.call("group_posts", group_id=gid)), 30)))
+        C.start()
+        C.call("connect", **B.addr())
+        wait(lambda: connected("C", "B") and connected("B", "C"), 20)
+        if not connected("A", "B"):
+            B.call("connect", **A.addr())
+            wait(lambda: connected("A", "B") and connected("B", "A"), 20)
 
         # 10. Websites stay up while their owner is offline — from visitors' verified copies — and
         #     copies upgrade to new versions. (A is connected to B; C is connected to B only.)
@@ -29172,6 +30520,8 @@ def run_selftest(args: argparse.Namespace) -> int:
             node._peer_info = {}
             node.transfers = _SN(fetch=lambda *_a, **_k: None)
             node.SOCIAL_TYPES, node.MAIL_TYPES = ZeroNodeApp.SOCIAL_TYPES, ZeroNodeApp.MAIL_TYPES
+            node.DEVICE_TYPES, node.ALIASED_TYPES = ZeroNodeApp.DEVICE_TYPES, ZeroNodeApp.ALIASED_TYPES
+            node._device_copy = lambda *_a: None
             node._notify_message = lambda *_: None
             node._dm_payload = ZeroNodeApp._dm_payload
             node._friend_pow, node._friend_req_seen, node._friend_nopow = {}, {}, []
@@ -29213,6 +30563,42 @@ def run_selftest(args: argparse.Namespace) -> int:
             and delivered and row is not None,
             f"request={request_seen} early_dropped={early_dropped} got={got} delivered={delivered}",
         )
+
+        # Linked devices: a pair of certificates (one each way) links two devices; one side alone, a forged one or
+        # a later revocation doesn't. A friend's linked device then writes into the same chat.
+        if CRYPTO_AVAILABLE:
+            laptop, desktop, stranger_id = generate_identity(), generate_identity(), generate_identity()
+            c_ab = make_device_cert(laptop, desktop.node_id)
+            c_ba = make_device_cert(desktop, laptop.node_id)
+            forged = dict(make_device_cert(stranger_id, desktop.node_id), owner=laptop.node_id)
+            pair_ok = linked_devices_of(laptop.node_id, [c_ab, c_ba]) == {desktop.node_id}
+            one_sided = linked_devices_of(laptop.node_id, [c_ab]) == set()
+            forged_no = linked_devices_of(laptop.node_id, [forged, c_ba]) == set()
+            revoked_no = linked_devices_of(laptop.node_id, [c_ab, c_ba], [make_device_revoke(laptop, desktop.node_id)]) == set()
+            relinked = linked_devices_of(laptop.node_id, [make_device_cert(laptop, desktop.node_id, at=int(time.time()) + 5),
+                                                          make_device_cert(desktop, laptop.node_id, at=int(time.time()) + 5)],
+                                         [make_device_revoke(laptop, desktop.node_id)]) == {desktop.node_id}
+            n4 = _social_node("n4", "4" * 64)
+            n4.friends.request(laptop.node_id)
+            n4.friends.accepted(laptop.node_id, "Laptop owner")
+            learned = n4.friends.learn_devices(laptop.node_id, [c_ab, c_ba]) == {desktop.node_id}
+            n4._handle_social({"type": "dm", "id": "d" * 32, "ts": time.time(), "text": "from my desktop"},
+                              _SN(node_id=desktop.node_id))
+            n4._handle_social({"type": "dm", "id": "e" * 32, "ts": time.time(), "text": "stranger"},
+                              _SN(node_id=stranger_id.node_id))
+            same_chat = [m["text"] for m in n4.friends.messages(laptop.node_id)] == ["from my desktop"] and \
+                not n4.friends.messages(stranger_id.node_id) and n4.friends.device_owner(desktop.node_id) == laptop.node_id
+            synced = n4.friends.merge_rows(laptop.node_id, [
+                {"id": "f" * 32, "mine": True, "ts": time.time(), "text": "sent on my other computer", "status": "sent"},
+                {"id": "d" * 32, "mine": False, "ts": time.time(), "text": "from my desktop"}])
+            n4.friends.merge_rows(laptop.node_id, [{"id": "f" * 32, "mine": True, "ts": time.time(), "text": "x",
+                                                    "status": "queued"}])
+            status = next(m["status"] for m in n4.friends.messages(laptop.node_id) if m["id"] == "f" * 32)
+            check("linked devices: a pair of signed certificates links two computers (one side alone, a forged one or "
+                  "an unlink doesn't); friends see one chat; your devices merge chat history without duplicates",
+                  pair_ok and one_sided and forged_no and revoked_no and relinked and learned and same_chat
+                  and synced == 1 and status == "sent",
+                  f"{pair_ok} {one_sided} {forged_no} {revoked_no} {relinked} {learned} {same_chat} {synced} {status}")
     finally:
         shutil.rmtree(social_root, ignore_errors=True)
 
@@ -29948,6 +31334,91 @@ def run_selftest(args: argparse.Namespace) -> int:
         globals().update(RELEASE_SIGNING_PUBKEYS=saved_keys[0], RELEASE_SIGNATURES_REQUIRED=saved_keys[1],
                          RELEASE_SIGNING_PUBKEY=saved_keys[2])
 
+    # --- Notifications: quiet hours, sounds, per-chat mute ---
+    import types
+    night, noon = datetime(2026, 1, 1, 23, 30), datetime(2026, 1, 1, 12, 0)
+    wav = notification_wav("chime")
+    quiet_ok = (quiet_hours_active("22-7", night) and not quiet_hours_active("22-7", noon)
+                and quiet_hours_active("0-9", datetime(2026, 1, 1, 3)) and not quiet_hours_active("", night)
+                and not quiet_hours_active("nonsense", night) and not quiet_hours_active("5-5", night))
+    check("notifications: quiet hours (also past midnight), a sound made by the app itself, per-chat mute",
+          quiet_ok and wav[:4] == b"RIFF" and len(notification_wav("pop")) < len(wav) and "muted_chats" in DEFAULT_SETTINGS
+          and all(v in ("", *[q for q, _l in QUIET_HOURS_CHOICES]) for v, _l in QUIET_HOURS_CHOICES))
+
+    # --- Chat export + media gallery ---
+    exported = export_chat_html("<Bob>", [
+        {"author_label": "You", "ts": 1.0, "text": "<script>alert(1)</script>", "attach": {"name": "a<b>.png", "size": 9}},
+        {"author_label": "Bob", "ts": 2.0, "text": "secret", "deleted": True}])
+    as_text = export_chat_text("Bob", [{"author_label": "Bob", "ts": 1.0, "text": "hi", "attach": {"name": "x.pdf"}}])
+    check("chat export: a readable HTML/text file — message text can't run as code, deleted messages stay deleted; "
+          "the 🖼 media page has its own address",
+          "<script>" not in exported and "&lt;script&gt;" in exported and "secret" not in exported
+          and "a&lt;b&gt;.png" in exported and "NOT encrypted" in exported and "[file: x.pdf]" in as_text
+          and address_to_page(page_address("media:friend:" + "a" * 64)) == "media:friend:" + "a" * 64
+          and address_to_page("zn://media/friend/zz") is None)
+
+    # --- Group notes + task board: who may do what ---
+    def _bp(author: str, ts: float, summary: str, **kw: Any) -> Any:
+        return types.SimpleNamespace(author=author, ts=ts, post_id=f"{ts:020.3f}", text=encode_board_body(summary, **kw))
+    o_id, m_id, x_id, nid_, tid_ = "0" * 64, "1" * 64, "2" * 64, "a" * 64, "b" * 64
+    board = group_board([
+        _bp(m_id, 1, "", note={"id": nid_, "op": "save", "title": "Plan", "body": "v1"}),
+        _bp(x_id, 2, "", note={"id": nid_, "op": "save", "title": "Plan", "body": "v2"}),   # anyone edits
+        _bp(x_id, 3, "", note={"id": nid_, "op": "delete"}),                               # …but can't delete
+        _bp(m_id, 4, "", task={"id": tid_, "op": "add", "title": "Buy tent"}),
+        _bp(x_id, 5, "", task={"id": tid_, "op": "assign", "who": x_id}),                  # takes it
+        _bp(m_id + "", 6, "", task={"id": tid_, "op": "move", "col": "doing"}),
+        _bp(o_id, 7, "", task={"id": tid_, "op": "assign", "who": ""}),                    # a moderator may release
+        _bp(x_id, 8, "", task={"id": tid_, "op": "rename", "title": "hijack"}),            # not the maker: ignored
+        _bp(x_id, 9, "", task={"id": tid_, "op": "delete"}),                               # ignored
+    ], moderators={o_id})
+    note, task = board["notes"].get(nid_), board["tasks"].get(tid_)
+    deleted = group_board([_bp(m_id, 1, "", note={"id": nid_, "op": "save", "title": "T", "body": "b"}),
+                           _bp(o_id, 2, "", note={"id": nid_, "op": "delete"})], moderators={o_id})
+    check("group notes + tasks: anyone edits notes and moves tasks; only the maker or the owner/admins delete or "
+          "rename; old versions see a one-line summary",
+          note is not None and note["body"] == "v2" and note["revisions"] == 2 and task is not None
+          and task["col"] == "doing" and task["who"] == "" and task["title"] == "Buy tent" and not deleted["notes"]
+          and decode_chat_body(encode_board_body("📝 wrote a note", note={"id": nid_, "op": "save", "title": "a", "body": ""}))[0]
+          == "📝 wrote a note" and "board" in GROUP_POST_KINDS)
+
+    # --- Event reminders ---
+    now_ts = 1_800_000_000.0
+    ev = [{"id": "e1", "title": "Picnic", "when": now_ts + 600, "yes": ["me"], "maybe": [], "no": []},
+          {"id": "e2", "title": "Meeting", "when": now_ts + 600, "yes": [], "maybe": [], "no": ["me"]},
+          {"id": "e3", "title": "Now", "when": now_ts - 60, "yes": [], "maybe": ["me"], "no": []},
+          {"id": "e4", "title": "Later", "when": now_ts + 7200, "yes": ["me"], "maybe": [], "no": []}]
+    due = due_event_reminders(ev, "me", now_ts, ["e3:now"])
+    check("event reminders: 15 minutes before and at the start, only for events you said yes/maybe to, never twice",
+          [d[0] for d in due] == ["e1:soon"])
+
+    # --- Offline delivery in groups: a post sealed for one member, opened and checked like any group post ---
+    if CRYPTO_AVAILABLE:
+        author_id, member_id = generate_identity(), generate_identity()
+        g_uri = build_group_join_uri("Offline club", secrets.token_hex(32), secrets.token_hex(16))
+        gm_author = GroupManager(Path(tempfile.mkdtemp(prefix="zn-gmail-a-")))
+        gm_member = GroupManager(Path(tempfile.mkdtemp(prefix="zn-gmail-b-")))
+        g_rec = gm_author.join_from_uri(g_uri)
+        gm_member.join_from_uri(g_uri)
+        env = gm_author.make_post(author_id, g_rec.group_id, "chat", "posted while you were away")
+        letter = seal_mail(author_id, member_id.node_id, member_id.x_public_raw,
+                           {"type": "group_post", "group": g_rec.group_id, "env": env})
+        opened = open_mail(member_id, letter)
+        RecvStub = type("RecvStub", (), {"_receive_mailed_group_post": ZeroNodeApp.__dict__["_receive_mailed_group_post"]})
+        recv = RecvStub()
+        relayed: list[str] = []
+        recv.groups, recv._post_log, recv._on_group_post = gm_member, (lambda *_a: None), (lambda *_a: None)
+        recv.discovery = types.SimpleNamespace(gossip_post=lambda gid, e: relayed.append(e["id"]) or 1)
+        recv._receive_mailed_group_post(opened["from"], opened["msg"])
+        got_post = [p.text for p in gm_member.log(g_rec.group_id).posts("chat")] == ["posted while you were away"]
+        recv._receive_mailed_group_post(member_id.node_id, opened["msg"])  # someone else's post "from" the member: no
+        tampered = dict(env, body=env["body"][:-4] + "AAAA", id=env["id"])
+        recv._receive_mailed_group_post(opened["from"], {"type": "group_post", "group": g_rec.group_id, "env": tampered})
+        check("offline delivery in groups: a post made while no other member is online is sealed for members and "
+              "left with friends; it arrives verified, is passed on to the group, and forgeries are refused",
+              opened is not None and opened["from"] == author_id.node_id and got_post and relayed == [env["id"]]
+              and len(gm_member.log(g_rec.group_id).posts("chat")) == 1 and GROUP_MAIL_RECIPIENTS >= 1)
+
     # --- Updates spread fast; a critical release cuts off older clients until they update ---
     import types
     saved_floor = NETWORK_MIN_VERSION
@@ -30242,6 +31713,27 @@ def run_selftest(args: argparse.Namespace) -> int:
             and "verified by" in rendered["people"] and FriendsManager(page_root).intros()[0]["name"] == "Carol",
             {k: len(v) for k, v in rendered.items()}.__repr__(),
         )
+        # The new pages: media gallery, notes, a note, tasks, linked devices; group chat shows mute/media/export.
+        pg_gm = GroupManager(page_root / "g")
+        pg_group = pg_gm.join_from_uri(build_group_join_uri("Page club", "ab" * 32, "cd" * 16, owner="4" * 64))
+        pg_ctx = dict(page_ctx, groups=pg_gm, media={}, thumbs=set(), device_code="zn://link/x/1/y/z", device_name="Laptop")
+        pg_me = generate_identity()
+        pg_gm.make_post(pg_me, pg_group.group_id, "board",
+                        encode_board_body("", note={"id": "e" * 64, "op": "save", "title": "Packing list", "body": "**tent**"}))
+        pg_gm.make_post(pg_me, pg_group.group_id, "board", encode_board_body("", task={"id": "f" * 64, "op": "add", "title": "Book a site"}))
+        pf.add_outgoing(bud, "photo", attach={"content_id": "c" * 64, "name": "beach.jpg", "size": 1234})
+        more = {
+            "media": _media_body("friend:" + bud, pg_ctx)[1], "notes": _group_notes_body(pg_group, pg_ctx),
+            "note": _group_note_view(pg_group, pg_ctx, "e" * 64), "tasks": _group_tasks_body(pg_group, pg_ctx),
+            "gchat": _group_chat_body(pg_group, pg_ctx), "devices": _identities_section(pg_ctx),
+            "routed": render_page(f"group:{pg_group.group_id}:tasks", pg_ctx)[1] + render_page("media:friend:" + bud, pg_ctx)[1],
+        }
+        check("new pages render: 🖼 media gallery, 📝 notes, ✅ task board, 📱 linked devices; chats show 🔕 mute · 🖼 media · 💾 export",
+              "beach.jpg" in more["media"] and "Packing list" in more["notes"] and "<b>tent</b>" in more["note"]
+              and "Book a site" in more["tasks"] and "take it" in more["tasks"] and "🔕 mute" in more["gchat"]
+              and "💾 export" in rendered["chat"] and "Link a new device" in more["devices"] and "Laptop" in more["devices"]
+              and "zn://link/x/1/y/z" in more["devices"] and "Book a site" in more["routed"] and "beach.jpg" in more["routed"],
+              {k: len(v) for k, v in more.items()}.__repr__())
     finally:
         shutil.rmtree(page_root, ignore_errors=True)
 
@@ -30611,7 +32103,8 @@ def render_icon_ico(sizes: tuple[int, ...] = (256, 48, 32, 16)) -> bytes:
 # ---------------------------------------------------------------------------
 
 REQUIRED_PACKAGES = ("cryptography>=41", "blake3>=0.3", "tkinterweb>=4.0", "Pillow>=11.0",
-                     "pystray>=0.19; sys_platform == 'win32'")  # tray icon on Windows only
+                     "pystray>=0.19; sys_platform == 'win32'",  # tray icon on Windows only
+                     "tkinterdnd2>=0.4")  # drag & drop (optional: never counted as missing)
 PRIVATE_ENV_DIR = "python-env"
 _SETUP_GUARD_ENV = "ZERONODE_SETUP_REEXEC"
 
@@ -30937,7 +32430,9 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             errors.append("site viewer did not open the site")
         _smoke_step(steps, "site viewer")
         yield
-        for page in ("home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
+        for page in (f"group:{group.group_id}:notes", f"group:{group.group_id}:tasks", f"media:friend:{friend}",
+                     f"media:group:{group.group_id}",
+                     "home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
                      "settings_network", "settings_appearance", "search:zebras", "directory", "settings_doctor",
                      "settings_usage", "settings_identity"):
             app._load_page(page)
