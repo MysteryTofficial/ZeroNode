@@ -230,6 +230,22 @@ def bump(version: str) -> int:
     return 0
 
 
+def same_package_contents(a: Path, b: Path) -> bool:
+    """True when two source zips hold the same files, in the same order, with the same bytes, permissions and dates.
+    The zip files themselves can differ: zlib builds compress differently (Fedora's zlib-ng vs Ubuntu's zlib), so
+    the package GitHub Actions made and one made here are compared by what's inside, not byte by byte."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(a) as za, zipfile.ZipFile(b) as zb:
+            ia, ib = za.infolist(), zb.infolist()
+            if [(i.filename, i.external_attr, i.date_time) for i in ia] != \
+                    [(i.filename, i.external_attr, i.date_time) for i in ib]:
+                return False
+            return all(za.read(x) == zb.read(y) for x, y in zip(ia, ib))
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
 def load_keys(zn, args) -> list:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -314,12 +330,12 @@ def main() -> int:
         apps = sorted(p for pattern in APP_PATTERNS for p in out.glob(pattern))
         package = out / zn.RELEASE_ASSET_NAME
         if package.is_file():
-            if package.read_bytes() != local_package.read_bytes():
-                print("ERROR: the zeronode-source.zip on GitHub is NOT identical to your local code at this version —\n"
+            if not same_package_contents(package, local_package):
+                print("ERROR: the zeronode-source.zip on GitHub does NOT contain your local code at this version —\n"
                       "       check that your checkout matches the tag (git status / git log). Nothing was signed.",
                       file=sys.stderr)
                 return 2
-            print("  ✔ the source package on GitHub is byte-for-byte your local code")
+            print("  ✔ the source package on GitHub contains exactly your local code (every file byte-for-byte)")
         else:
             package = Path(shutil.copy2(local_package, package))
     else:
