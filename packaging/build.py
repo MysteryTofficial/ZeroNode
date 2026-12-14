@@ -351,14 +351,28 @@ def package_linux_folder(folder: Path) -> Path:
 
 def test_artifact(artifact: Path, gui_test: bool) -> None:
     test_home = platform_build_dir() / "test-home"
-    env = dict(os.environ, ZERONODE_HOME=str(test_home), APPIMAGE_EXTRACT_AND_RUN="1")
     shutil.rmtree(test_home, ignore_errors=True)
+
+    def env_for(run_name: str) -> dict[str, str]:
+        # Without FUSE an AppImage unpacks itself to $TMPDIR/appimage_extracted_<hash> and deletes it on exit — the
+        # same name for every run. Two runs right after each other could meet a folder still being deleted (exit
+        # 127, no message). Each run gets its own temporary folder.
+        tmp = test_home / f"tmp-{run_name}"
+        tmp.mkdir(parents=True, exist_ok=True)
+        return dict(os.environ, ZERONODE_HOME=str(test_home), APPIMAGE_EXTRACT_AND_RUN="1", TMPDIR=str(tmp))
+
     try:
         log(f"Self-test of {artifact.name} …")
-        run([artifact, "--selftest", "--skip-network"], env=env)
+        run([artifact, "--selftest", "--skip-network"], env=env_for("selftest"))
         if gui_test:
             log(f"UI smoke test of {artifact.name} …")
-            run([artifact, "--ui-smoke"], env=env)
+            try:
+                run([artifact, "--ui-smoke"], env=env_for("ui-smoke"))
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == 127 and artifact.suffix == ".AppImage":
+                    log("Exit 127 = the AppImage couldn't start its program. To see why, run it by hand with "
+                        "APPIMAGE_EXTRACT_AND_RUN=1 and look for 'execv' or library errors above.")
+                raise
     finally:
         app_log = test_home / "zeronode.log"  # the windowed .exe has no console: it logs here
         if app_log.is_file():
