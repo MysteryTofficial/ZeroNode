@@ -15280,10 +15280,14 @@ if TK_AVAILABLE:
             self._center_over(parent)
 
         def _center_over(self, parent: tk.Misc) -> None:
-            self.update_idletasks()
-            px = parent.winfo_rootx() + max((parent.winfo_width() - self.winfo_width()) // 2, 0)
-            py = parent.winfo_rooty() + max((parent.winfo_height() - self.winfo_height()) // 2, 0)
-            self.geometry(f"+{px}+{py}")
+            # Measured once Tk has laid the window out by itself — forcing it (update_idletasks) from inside an event
+            # also runs the web view's pending layout, which crashed the Linux app.
+            def _place() -> None:
+                with contextlib.suppress(tk.TclError):
+                    px = parent.winfo_rootx() + max((parent.winfo_width() - self.winfo_reqwidth()) // 2, 0)
+                    py = parent.winfo_rooty() + max((parent.winfo_height() - self.winfo_reqheight()) // 2, 0)
+                    self.geometry(f"+{px}+{py}")
+            self.after_idle(_place)
 
         def _apply(self) -> None:
             self.result = "apply"
@@ -15494,10 +15498,14 @@ if TK_AVAILABLE:
                 pass
 
         def _center_over(self, parent: tk.Misc) -> None:
-            self.update_idletasks()
-            px = parent.winfo_rootx() + max((parent.winfo_width() - self.winfo_width()) // 2, 0)
-            py = parent.winfo_rooty() + max((parent.winfo_height() - self.winfo_height()) // 2, 0)
-            self.geometry(f"+{px}+{py}")
+            # Measured once Tk has laid the window out by itself — forcing it (update_idletasks) from inside an event
+            # also runs the web view's pending layout, which crashed the Linux app.
+            def _place() -> None:
+                with contextlib.suppress(tk.TclError):
+                    px = parent.winfo_rootx() + max((parent.winfo_width() - self.winfo_reqwidth()) // 2, 0)
+                    py = parent.winfo_rooty() + max((parent.winfo_height() - self.winfo_reqheight()) // 2, 0)
+                    self.geometry(f"+{px}+{py}")
+            self.after_idle(_place)
 
         def set_values(self, title: str = "", flair: str = "", color: str = "", tags: str = "", body: str = "") -> None:
             """Populate the fields (used by tests and quick-fill helpers)."""
@@ -23862,8 +23870,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         """Put *text* on the system clipboard (used for full content ids)."""
         try:
             self.clipboard_clear()
-            self.clipboard_append(text)
-            self.update_idletasks()
+            self.clipboard_append(text)  # (no update_idletasks(): forcing pending work from inside an event crashed the
+            # web view in the Linux app — Tk serves the clipboard to other programs by itself)
         except Exception as exc:  # pragma: no cover - clipboard is platform specific
             self.log("err", f"Could not copy to clipboard: {exc}")
 
@@ -24534,10 +24542,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             cursor="hand2",
         ).pack(fill="x", padx=14, pady=(0, 12))
 
-        self.update_idletasks()
-        px = self.winfo_rootx() + self.winfo_width() - popover.winfo_width() - 20
-        py = self.winfo_rooty() + self.winfo_height() - popover.winfo_height() - 44
-        popover.geometry(f"+{max(px, 0)}+{max(py, 0)}")
+        def _place() -> None:  # measured after Tk's own layout pass (forcing it crashed the web view on Linux)
+            with contextlib.suppress(tk.TclError):
+                px = self.winfo_rootx() + self.winfo_width() - popover.winfo_reqwidth() - 20
+                py = self.winfo_rooty() + self.winfo_height() - popover.winfo_reqheight() - 44
+                popover.geometry(f"+{max(px, 0)}+{max(py, 0)}")
+        self.after_idle(_place)
 
     def _wrap_popover_action(self, action: Callable[[], None]) -> Callable[[], None]:
         def _run() -> None:
@@ -30683,133 +30693,157 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
         "".join(__import__("traceback").format_exception(exc, value, tb))
     )
 
-    def drive() -> None:
+    # Each step runs as its own event and then hands back to Tk's main loop (``yield``) — like a user clicking.
+    # Doing everything inside one event and forcing redraws (update / update_idletasks) crashed the packaged Linux
+    # app's web view on CI; a real user can't produce that situation, so the test doesn't either.
+    def drive() -> Any:
+        for iid, _parent, _text in TREE_STRUCTURE:
+            app._load_page(iid)
+            _smoke_step(steps, iid)
+            yield
+        for query in ("peers", "zn://settings_privacy", "holiday photos", "zn://nope", "https://example.com"):
+            app.address_var.set(query)
+            app._on_address_submit()
+            _smoke_step(steps, f"address:{query}")
+            yield
+        app._new_tab()
+        app._load_page("transfers")
+        app._go_back()
+        app._go_forward()
+        app._cycle_tab(1)
+        app._switch_tab(1)
+        app._close_tab(1)
+        app._close_tab(0)  # last tab: resets to home instead of closing
+        app._toggle_console()
+        app._toggle_console()
+        yield
+        # Friends + private chat with the input bar at the bottom (friend is offline: message queues).
+        friend = "ab" * 32
+        app.friends.request(friend)
+        app.friends.accepted(friend, "Smoke Friend")
+        app._refresh_friend_tree()
+        app._load_page("friends")
+        app._load_page(f"friend:{friend}")
+        if not app._composer_visible:
+            errors.append("composer not shown on a friend chat")
+        # The input bar must be fully visible in a small window too (not only full screen).
+        app.geometry("1000x620")
+        for _ in range(4):  # let the window manager resize it and Tk lay it out
+            yield
+        bar_bottom = app.composer.winfo_rooty() + app.composer.winfo_height()
+        window_bottom = app.winfo_rooty() + app.winfo_height()
+        if (not app.composer.winfo_ismapped() or app.composer.winfo_height() < app.composer.winfo_reqheight() - 2
+                or bar_bottom > window_bottom):
+            errors.append(f"input bar cut off in a 1000x620 window (height {app.composer.winfo_height()}"
+                          f"/{app.composer.winfo_reqheight()}, bottom {bar_bottom} > {window_bottom})")
+        app._composer_insert("hello 😀")
+        app._composer_send()
+        if [m["text"] for m in app.friends.messages(friend)] != ["hello 😀"]:
+            errors.append("private message was not stored/queued")
+        _smoke_step(steps, "friend chat")
+        yield
+        # Group chat through the same input bar.
+        group = app.groups.create_group("Smoke Group", owner=app.node_id)
+        app._sync_peer_tree()
+        app._load_page(f"group:{group.group_id}:chat")
+        app._composer_insert("hi group")
+        app._composer_send()
+        if not any(decode_chat_body(p.text)[0] == "hi group" for p in app.groups.log(group.group_id).posts("chat")):
+            errors.append("group chat message was not posted")
+        app._load_page("global")
+        if app._composer_visible:
+            errors.append("composer still shown outside chats")
+        _smoke_step(steps, "group chat")
+        yield
+        # Websites: create one from a folder and open its page; plus Home and Chats.
+        site_src = smoke_home / "site-src"
+        site_src.mkdir()
+        (site_src / "index.html").write_text("<h1>smoke</h1>", encoding="utf-8")
+        site = app.sites.create("Smoke Site", site_src)
+        app._refresh_friend_tree()
+        own_site = site_url(app.node_id, site["slug"])
+        app._load_page("zsite:" + own_site)  # opens inside the viewer (fetched in the background)
+        app._show_site_view(app._site_token, own_site, app.node_id, site["slug"], 200, "text/html; charset=utf-8",
+                            b"<h1>smoke</h1><script>x()</script><img src='/missing.png'>", "index.html")
+        if app._site_view != (app.node_id, site["slug"]):
+            errors.append("site viewer did not open the site")
+        _smoke_step(steps, "site viewer")
+        yield
+        for page in ("home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
+                     "settings_network", "settings_appearance", "search:zebras", "directory", "settings_doctor",
+                     "settings_usage", "settings_identity"):
+            app._load_page(page)
+            yield
+        _smoke_step(steps, "home/chats/websites/settings pages")
+        app.settings.set("bookmarks", [{"title": "Smoke", "url": own_site}])
+        app._refresh_bookmark_bar()
+        app._show_welcome()
+        yield
+        for child in app.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                child.destroy()
+        _smoke_step(steps, "bookmarks bar + welcome guide")
+        app._load_page("home")
+        app._toggle_reveal()   # 👁 show …
+        if app._privacy_masked():
+            errors.append("👁 did not reveal private info")
+        app._toggle_reveal()   # … 🙈 hide again
+        if not app._privacy_masked():
+            errors.append("🙈 did not hide private info")
+        _smoke_step(steps, "privacy screen")
+        yield
+        app._focus_search()
+        yield
+        app._search_showing_placeholder = False  # (the box may not get keyboard focus in a test run)
+        app.search_var.set("zebras")
+        app._submit_search()  # exactly what pressing Enter in the box does
+        yield
+        if app._current_iid != "search:zebras":
+            errors.append(f"search bar did not open the results ({app._current_iid})")
+        _smoke_step(steps, "search bar")
+        yield
+        app._load_page(HOME_PAGE)  # back home: the final check expects the start page
+        before = len(app._tabs)
+        app._open_link_in_new_tab("zn://chats")
+        if len(app._tabs) != before + 1:
+            errors.append("middle-click did not open a new tab")
+        app._close_tab(len(app._tabs) - 1)
+        app._lock_now()  # builds the lock screen (no password set here)
+        if not app._locked or app.state() != "withdrawn":
+            errors.append("lock screen did not hide the window")
+        app._lock_window.destroy()
+        app._locked = False
+        app.deiconify()
+        app._read_aloud()  # no speech engine needed: it only logs if none is found
+        _smoke_step(steps, "lock screen + read aloud")
+        yield
+        app._reload_current_page()
+        app._focus_address()
+        app._reset_address_bar(unfocus=True)
+        yield
+        _smoke_step(steps, "browser controls")
+        if len(app._tabs) != 1 or app._current_iid != HOME_PAGE:
+            errors.append(f"unexpected tab state: {len(app._tabs)} tabs, page {app._current_iid}")
+
+    sequence = drive()
+
+    def tick() -> None:
         try:
-            for iid, _parent, _text in TREE_STRUCTURE:
-                app._load_page(iid)
-                _smoke_step(steps, iid)
-            for query in ("peers", "zn://settings_privacy", "holiday photos", "zn://nope", "https://example.com"):
-                app.address_var.set(query)
-                app._on_address_submit()
-                _smoke_step(steps, f"address:{query}")
-            app._new_tab()
-            app._load_page("transfers")
-            app._go_back()
-            app._go_forward()
-            app._cycle_tab(1)
-            app._switch_tab(1)
-            app._close_tab(1)
-            app._close_tab(0)  # last tab: resets to home instead of closing
-            app._toggle_console()
-            app._toggle_console()
-            # Friends + private chat with the input bar at the bottom (friend is offline: message queues).
-            friend = "ab" * 32
-            app.friends.request(friend)
-            app.friends.accepted(friend, "Smoke Friend")
-            app._refresh_friend_tree()
-            app._load_page("friends")
-            app._load_page(f"friend:{friend}")
-            if not app._composer_visible:
-                errors.append("composer not shown on a friend chat")
-            # The input bar must be fully visible in a small window too (not only full screen).
-            app.geometry("1000x620")
-            app.update()
-            bar_bottom = app.composer.winfo_rooty() + app.composer.winfo_height()
-            window_bottom = app.winfo_rooty() + app.winfo_height()
-            if (not app.composer.winfo_ismapped() or app.composer.winfo_height() < app.composer.winfo_reqheight() - 2
-                    or bar_bottom > window_bottom):
-                errors.append(f"input bar cut off in a 1000x620 window (height {app.composer.winfo_height()}"
-                              f"/{app.composer.winfo_reqheight()}, bottom {bar_bottom} > {window_bottom})")
-            app._composer_insert("hello 😀")
-            app._composer_send()
-            if [m["text"] for m in app.friends.messages(friend)] != ["hello 😀"]:
-                errors.append("private message was not stored/queued")
-            _smoke_step(steps, "friend chat")
-            # Group chat through the same input bar.
-            group = app.groups.create_group("Smoke Group", owner=app.node_id)
-            app._sync_peer_tree()
-            app._load_page(f"group:{group.group_id}:chat")
-            app._composer_insert("hi group")
-            app._composer_send()
-            if not any(decode_chat_body(p.text)[0] == "hi group" for p in app.groups.log(group.group_id).posts("chat")):
-                errors.append("group chat message was not posted")
-            app._load_page("global")
-            if app._composer_visible:
-                errors.append("composer still shown outside chats")
-            _smoke_step(steps, "group chat")
-            # Websites: create one from a folder and open its page; plus Home and Chats.
-            site_src = smoke_home / "site-src"
-            site_src.mkdir()
-            (site_src / "index.html").write_text("<h1>smoke</h1>", encoding="utf-8")
-            site = app.sites.create("Smoke Site", site_src)
-            app._refresh_friend_tree()
-            own_site = site_url(app.node_id, site["slug"])
-            app._load_page("zsite:" + own_site)  # opens inside the viewer (fetched in the background)
-            app._show_site_view(app._site_token, own_site, app.node_id, site["slug"], 200, "text/html; charset=utf-8",
-                                b"<h1>smoke</h1><script>x()</script><img src='/missing.png'>", "index.html")
-            if app._site_view != (app.node_id, site["slug"]):
-                errors.append("site viewer did not open the site")
-            _smoke_step(steps, "site viewer")
-            for page in ("home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
-                         "settings_network", "settings_appearance", "search:zebras", "directory", "settings_doctor",
-                         "settings_usage", "settings_identity"):
-                app._load_page(page)
-            _smoke_step(steps, "home/chats/websites/settings pages")
-            app.settings.set("bookmarks", [{"title": "Smoke", "url": own_site}])
-            app._refresh_bookmark_bar()
-            app._show_welcome()
-            app.update_idletasks()
-            for child in app.winfo_children():
-                if isinstance(child, tk.Toplevel):
-                    child.destroy()
-            _smoke_step(steps, "bookmarks bar + welcome guide")
-            app._load_page("home")
-            app._toggle_reveal()   # 👁 show …
-            if app._privacy_masked():
-                errors.append("👁 did not reveal private info")
-            app._toggle_reveal()   # … 🙈 hide again
-            if not app._privacy_masked():
-                errors.append("🙈 did not hide private info")
-            _smoke_step(steps, "privacy screen")
-            app._focus_search()
-            app.update()
-            app._search_showing_placeholder = False  # (the box may not get keyboard focus in a test run)
-            app.search_var.set("zebras")
-            app._submit_search()  # exactly what pressing Enter in the box does
-            app.update()
-            if app._current_iid != "search:zebras":
-                errors.append(f"search bar did not open the results ({app._current_iid})")
-            _smoke_step(steps, "search bar")
-            app._load_page(HOME_PAGE)  # back home: the final check expects the start page
-            before = len(app._tabs)
-            app._open_link_in_new_tab("zn://chats")
-            if len(app._tabs) != before + 1:
-                errors.append("middle-click did not open a new tab")
-            app._close_tab(len(app._tabs) - 1)
-            app._lock_now()  # builds the lock screen (no password set here)
-            if not app._locked or app.state() != "withdrawn":
-                errors.append("lock screen did not hide the window")
-            app._lock_window.destroy()
-            app._locked = False
-            app.deiconify()
-            app._read_aloud()  # no speech engine needed: it only logs if none is found
-            _smoke_step(steps, "lock screen + read aloud")
-            app._reload_current_page()
-            app._focus_address()
-            app._reset_address_bar(unfocus=True)
-            app.update_idletasks()
-            _smoke_step(steps, "browser controls")
-            if len(app._tabs) != 1 or app._current_iid != HOME_PAGE:
-                errors.append(f"unexpected tab state: {len(app._tabs)} tabs, page {app._current_iid}")
+            next(sequence)
+        except StopIteration:
+            app.after(500, finish)
+            return
         except Exception:  # noqa: BLE001 - every failure must be reported
             errors.append(__import__("traceback").format_exc())
-        app.after(500, finish)
+            app.after(500, finish)
+            return
+        app.after(80, tick)  # the main loop draws, lays out and handles events in between — like a user
 
     def finish() -> None:
         print("  ui-smoke: closing the window …", flush=True)
         app._on_close()
 
-    app.after(1500, drive)
+    app.after(1500, tick)
     app.mainloop()
     print("  ui-smoke: window closed", flush=True)
     for error in errors:
