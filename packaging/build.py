@@ -362,10 +362,24 @@ def test_artifact(artifact: Path, gui_test: bool) -> None:
     finally:
         app_log = test_home / "zeronode.log"  # the windowed .exe has no console: it logs here
         if app_log.is_file():
-            print(app_log.read_text(encoding="utf-8", errors="replace")[-20000:], flush=True)
+            text = app_log.read_text(encoding="utf-8", errors="replace")
+            failed = [line for line in text.splitlines() if "[FAIL]" in line or "Traceback" in line or "Error" in line]
+            if failed:  # first, so the reason is never cut off
+                print("---- failed checks / errors in the app's log ----\n" + "\n".join(failed[:60]), flush=True)
+            print("---- end of the app's log ----\n" + text[-20000:], flush=True)
+
+
+def _utf8_output() -> None:
+    """Windows prints piped output in cp1252, which can't show "→", emoji … — print UTF-8 everywhere."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 def main() -> int:
+    _utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--with-tor", action="store_true", help="bundle the verified Tor Expert Bundle")
     parser.add_argument("--test", action="store_true", help="run the built app's self-test (+ UI smoke test if a display exists)")

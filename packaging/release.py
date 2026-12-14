@@ -221,7 +221,17 @@ def load_keys(zn, args) -> list:
     return keys
 
 
+def _utf8_output() -> None:
+    """Windows prints piped output in cp1252, which can't show "→", emoji … — print UTF-8 everywhere."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> int:
+    _utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--setup", action="store_true", help="make the three release keys (once)")
     parser.add_argument("--rotate", choices=sorted(ROLE_MARKERS), help="replace one lost or stolen release key")
