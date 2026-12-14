@@ -49,6 +49,7 @@ import argparse
 import base64
 import asyncio
 import contextlib
+import faulthandler
 import hashlib
 import hmac
 import importlib.util
@@ -30654,6 +30655,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _smoke_step(steps: list[str], name: str) -> None:
+    """One step of the window test done — printed right away, so a crash shows where it happened."""
+    steps.append(name)
+    print(f"  ui-smoke: {name}", flush=True)
+
+
 def run_ui_smoke(args: argparse.Namespace) -> int:
     """
     Open the real window, drive every page and browser control, then close. Any
@@ -30680,11 +30687,11 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
         try:
             for iid, _parent, _text in TREE_STRUCTURE:
                 app._load_page(iid)
-                steps.append(iid)
+                _smoke_step(steps, iid)
             for query in ("peers", "zn://settings_privacy", "holiday photos", "zn://nope", "https://example.com"):
                 app.address_var.set(query)
                 app._on_address_submit()
-                steps.append(f"address:{query}")
+                _smoke_step(steps, f"address:{query}")
             app._new_tab()
             app._load_page("transfers")
             app._go_back()
@@ -30717,7 +30724,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             app._composer_send()
             if [m["text"] for m in app.friends.messages(friend)] != ["hello 😀"]:
                 errors.append("private message was not stored/queued")
-            steps.append("friend chat")
+            _smoke_step(steps, "friend chat")
             # Group chat through the same input bar.
             group = app.groups.create_group("Smoke Group", owner=app.node_id)
             app._sync_peer_tree()
@@ -30729,7 +30736,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             app._load_page("global")
             if app._composer_visible:
                 errors.append("composer still shown outside chats")
-            steps.append("group chat")
+            _smoke_step(steps, "group chat")
             # Websites: create one from a folder and open its page; plus Home and Chats.
             site_src = smoke_home / "site-src"
             site_src.mkdir()
@@ -30742,12 +30749,12 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
                                 b"<h1>smoke</h1><script>x()</script><img src='/missing.png'>", "index.html")
             if app._site_view != (app.node_id, site["slug"]):
                 errors.append("site viewer did not open the site")
-            steps.append("site viewer")
+            _smoke_step(steps, "site viewer")
             for page in ("home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
                          "settings_network", "settings_appearance", "search:zebras", "directory", "settings_doctor",
                          "settings_usage", "settings_identity"):
                 app._load_page(page)
-            steps.append("home/chats/websites/settings pages")
+            _smoke_step(steps, "home/chats/websites/settings pages")
             app.settings.set("bookmarks", [{"title": "Smoke", "url": own_site}])
             app._refresh_bookmark_bar()
             app._show_welcome()
@@ -30755,7 +30762,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             for child in app.winfo_children():
                 if isinstance(child, tk.Toplevel):
                     child.destroy()
-            steps.append("bookmarks bar + welcome guide")
+            _smoke_step(steps, "bookmarks bar + welcome guide")
             app._load_page("home")
             app._toggle_reveal()   # 👁 show …
             if app._privacy_masked():
@@ -30763,7 +30770,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             app._toggle_reveal()   # … 🙈 hide again
             if not app._privacy_masked():
                 errors.append("🙈 did not hide private info")
-            steps.append("privacy screen")
+            _smoke_step(steps, "privacy screen")
             app._focus_search()
             app.update()
             app._search_showing_placeholder = False  # (the box may not get keyboard focus in a test run)
@@ -30772,7 +30779,7 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             app.update()
             if app._current_iid != "search:zebras":
                 errors.append(f"search bar did not open the results ({app._current_iid})")
-            steps.append("search bar")
+            _smoke_step(steps, "search bar")
             app._load_page(HOME_PAGE)  # back home: the final check expects the start page
             before = len(app._tabs)
             app._open_link_in_new_tab("zn://chats")
@@ -30786,12 +30793,12 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
             app._locked = False
             app.deiconify()
             app._read_aloud()  # no speech engine needed: it only logs if none is found
-            steps.append("lock screen + read aloud")
+            _smoke_step(steps, "lock screen + read aloud")
             app._reload_current_page()
             app._focus_address()
             app._reset_address_bar(unfocus=True)
             app.update_idletasks()
-            steps.append("browser controls")
+            _smoke_step(steps, "browser controls")
             if len(app._tabs) != 1 or app._current_iid != HOME_PAGE:
                 errors.append(f"unexpected tab state: {len(app._tabs)} tabs, page {app._current_iid}")
         except Exception:  # noqa: BLE001 - every failure must be reported
@@ -30799,10 +30806,12 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
         app.after(500, finish)
 
     def finish() -> None:
+        print("  ui-smoke: closing the window …", flush=True)
         app._on_close()
 
     app.after(1500, drive)
     app.mainloop()
+    print("  ui-smoke: window closed", flush=True)
     for error in errors:
         print(f"[UI ERROR] {error}", file=sys.stderr)
     print(f"UI smoke test: {len(steps)} steps, {len(errors)} error(s)", flush=True)
@@ -30856,6 +30865,10 @@ def _after_app_update() -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     _log_to_file_if_no_console()
     _utf8_output()
+    with contextlib.suppress(AttributeError, ValueError, OSError, RuntimeError):
+        # A crash inside a native library (Tk, the web view) has no Python traceback: this prints where every thread
+        # was at that moment (into the terminal, or zeronode.log for the windowed app) — so it can be found and fixed.
+        faulthandler.enable(all_threads=True)
     _after_app_update()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_arg_parser().parse_args(raw_argv)
