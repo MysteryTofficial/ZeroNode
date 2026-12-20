@@ -36840,6 +36840,9 @@ def run_selftest(args: argparse.Namespace) -> int:
 
     passed = sum(1 for _name, ok, _detail in results if ok)
     print(f"Result: {passed}/{len(results)} checks passed")
+    for name, ok, detail in results:  # repeated at the very end, so a log's last lines always show what broke
+        if not ok:
+            print(f"  FAILED: {name}" + (f" — {detail[:600]}" if detail else ""))
     return 0 if passed == len(results) else 1
 
 
