@@ -22,7 +22,7 @@ On **Windows** it goes to the **tray icon** next to the clock (click it to open 
 **Lock** and **Quit ZeroNode**). On **Linux and macOS** the window is minimized to the taskbar/dock — the same on
 every desktop (KDE, GNOME, Xfce …) — so click it there. Starting ZeroNode again also brings the running window
 back. To quit: **⋯ → Quit ZeroNode**.
-Prefer the old behaviour? Settings → Appearance & system → 🗕 Keep running in the background → off.
+Prefer the old behaviour? Settings → Layout & look → 🗕 Keep running in the background → off.
 
 **The first start** takes a minute or two: ZeroNode starts its own private Tor and connects to the Tor
 network. Watch the line at the bottom of the window — when it says **Tor onion service active**, you're
@@ -35,6 +35,68 @@ Windows may show *"Windows protected your PC"* for apps that aren't from the Mic
 ---
 
 ## 2. The window
+
+**New interface.** ZeroNode opens in a modern window: the sidebar on the left (☰ makes it a narrow icon bar), the
+search bar at the top (**Ctrl+K**), the **traffic meter** (↓ download / ↑ upload — click it for a 10-minute graph
+and what the traffic is for), and the status pill (green = connected privately through Tor; click it for the
+connection doctor). **⏻** quits ZeroNode. It needs the web view of your system:
+
+- **Windows 10/11:** built in (Edge WebView2).
+- **Linux:** GTK + WebKitGTK with Python bindings — already there on most desktops. If ZeroNode opens the classic
+  window instead: Fedora `sudo dnf install python3-gobject webkit2gtk4.1` · Debian/Ubuntu
+  `sudo apt install python3-gi gir1.2-webkit2-4.1`.
+
+- **Chats:** your private conversations in a list next to the open chat (find, All · Online · Unread, **＋ Friend**).
+  **ⓘ Details** at the top opens a side panel: mute, media, export, disappearing messages, members and roles.
+- **Groups:** each group has its own entry on the left. Open it and its channels appear next to it: **# general**
+  and the group's other channels, notes, tasks, forum, shared files and — for the owner and admins — the
+  **🛡 Admin panel**. **＋ New or join a group** is under the list of groups.
+- **Channels:** the owner and admins add one with **＋** next to *Talk* (name, what it's for, and whether everyone or
+  only owner & admins write there); ✏ edit and 🗑 remove are at the top of the channel. Messages, polls, events and
+  files go into the channel that's open. Members with an older ZeroNode see all channels in one chat.
+- **Roles:** in the 🛡 Admin panel → *Roles and rights*, **＋ New role** (for example "Trail leaders"), then switch
+  its rights on and off (Talking · Organising · Moderating) and give it to members (*role…* next to a member, or
+  *Give this role to someone*). *everyone* sets what every member may do. A channel can let only some roles write.
+  Everyone in a group can read every channel — they all hold the group's key; for a private room, make a separate
+  group.
+- **Files:** filter with the chips or the box; tick files to copy their links or stop sharing them together; click a
+  file's name for its details.
+- **Settings** has its own column with every section. In Chats and Settings the sidebar is a narrow icon bar; ☰ shows
+  the whole tree again.
+- **Sidebar tree:** Chats, Settings and a group's channels aren't repeated in it (they have their column).
+  **📌 Pin to the sidebar** in a friend's ⓘ Details puts that chat under *Pinned*.
+- **Websites** open right inside the window (without scripts, like everywhere in ZeroNode).
+- **Send later:** type a message and press **⏱** next to Send — pick a time (in 1 hour, tonight, tomorrow morning, …
+  or your own). It waits in the chat (*send now · edit · cancel*) and this ZeroNode sends it then; if it isn't
+  running at that moment, as soon as it runs again. On a home server it's sent even when your computer is off.
+- **Remind me:** *⏰ remind me* under a message — at that time you get a notification and it shows in 🔔 Mentions
+  (which also lists what's coming up).
+- **Play videos and music:** *▶ play* on a video or song (in a chat, in Files, or in a file's details) opens the
+  built-in player — formats your system can play (MP4, WebM, MP3, FLAC, Ogg, Opus, WAV, AAC); anything else:
+  *Open in my player*. **👥 Watch together…** above the player invites a group or a friend (the file goes along if
+  they don't have it); they open it and press **Join**, and play, pause and jumps are shared while you watch.
+- **Drop links (people without ZeroNode):** *🔗 drop link* on a file (or Files → Drop links → *Send a file to someone
+  without ZeroNode*) makes a link they open in **Tor Browser**. Pick how long it works, how many downloads, an optional
+  password (tell it to them another way) and whether they may send files back. The link has an onion address of its
+  own (it doesn't reveal your ZeroNode address); your computer serves it, so ZeroNode must be running. *📥 Ask someone
+  for a file* makes a link that only receives. Files sent back land in Downloads → "From drop links".
+- **Personal cloud:** Files → **☁ Personal cloud** → *Add a folder*. It appears on your other linked devices by
+  itself (in "ZeroNode Cloud" in your home folder; on a home server in ZeroNode's own folder) and stays the same
+  everywhere — new files, changes and deletions follow. Old versions and deleted files are kept 30 days (🕘 old
+  versions, 🗑 deleted files). If a file was changed on two devices, both are kept: *Keep both* or *Use this version*.
+  Link your devices first (Settings → You & your devices). Up to 1000 files per folder.
+- **Link previews:** links in chats get a card — ZeroNode websites (name, title, description), contact links and
+  group invites. Web links (https://) only get one when you press **🧅 Preview through Tor**, or automatically if
+  you turn on Settings → Privacy & safety → *Web link previews*. They're fetched through Tor on a circuit of their
+  own, text only; the website never sees your IP. Clicking a web link copies it (open it in Tor Browser).
+- **Make it yours:** Settings → **Layout & look** — pick a ready-made look or choose the accent colour, font, chat
+  bubbles or lines, compact spacing, the theme (also "like my computer"), the start page, whether ⓘ Details opens by
+  itself, and the sidebar's order (↑) and entries (hide what you don't use). **↺ Reset to the default layout** undoes
+  it all. The classic window keeps its own, simpler look settings.
+
+Prefer the old window? Settings → Layout & look → **🪟 Window → classic window** (or start with `--classic`).
+The rest of this chapter describes the classic window; the new interface has the same pages and actions.
+
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -66,7 +128,7 @@ Windows may show *"Windows protected your PC"* for apps that aren't from the Mic
 | 📁 **Files** | What you share, what you downloaded, what others offer (**fetch**); *Downloads & uploads* shows progress |
 | 🌐 **Websites** | Your websites (publish, who can see them, update, pause) and *Sites on ZeroNode* shared with you |
 | 🔒 **Groups** | Private groups with their **Files** and **Forum** (the group chat is under Chats) |
-| ⚙ **Settings** | Your address, backup & identities · Privacy & Tor (invisible/stealth mode, password, emergency wipe, bridges) · Network (bandwidth) · Updates · Appearance & system |
+| ⚙ **Settings** | You & your devices (address, backup, identities) · Privacy & safety (invisible/stealth mode, password, emergency wipe) · Notifications · Files & downloads (folder, bandwidth, seeding) · Layout & look · Web interface · Network & Tor (bridges) · Updates · Connection doctor · Data usage |
 | ❓ **Help** | A short version of this guide (also **F1**) |
 
 Middle-click an entry to open it in a new tab.
@@ -147,8 +209,8 @@ or to share them (anywhere else) — ZeroNode always asks first.
 - **Offline delivery:** when your friend is offline, ZeroNode seals the message so only they can open it and
   leaves it with up to three of your friends who are online. They hand it over when your friend connects — even
   if you're offline by then. They can't read it; they only learn that something from you is waiting for that
-  person. Small files (up to 2 MB) travel the same way, sealed. (Switch it off under Settings → Privacy & Tor.)
-- **Opt-in:** ✍ *typing…* and ✓✓ *read* (Settings → Privacy & Tor). Both are off by default because they show
+  person. Small files (up to 2 MB) travel the same way, sealed. (Switch it off under Settings → Privacy & safety.)
+- **Opt-in:** ✍ *typing…* and ✓✓ *read* (Settings → Privacy & safety). Both are off by default because they show
   when you're active.
 - **⏱ Disappearing messages** (top of the chat): off, 1 hour, 1 day or 7 days. Your friend sees the same
   setting; messages are deleted on both computers when they expire.
@@ -312,7 +374,7 @@ can be set by the owner or an admin — every member deletes older messages. Own
 members' messages and files (other members' ZeroNode checks that the removal really comes from an owner/admin).
 
 **📅 Reminders:** for events you answered ✔ or ?, ZeroNode reminds you 15 minutes before and when it starts
-(switch it off under Settings → Privacy & Tor).
+(switch it off under Settings → Privacy & safety).
 
 ### Group notes and tasks
 On a group's page: **📝 Notes** — shared pages everyone in the group can read and edit (plans, packing lists, how-tos;
@@ -386,7 +448,7 @@ default**: your onion address, contact link, group invite links, QR codes, safet
 `•••••` — on pages, in the activity log, the network popover and the terminal. Press **👁** (next to ⋯ in the
 address bar, or **Ctrl+Shift+H**) to show them for 60 seconds; **🙈** hides them again right away. **📋 Copy**
 buttons copy the real value without ever showing it. You can switch the privacy screen off under Settings →
-Appearance & system.
+Layout & look.
 
 ### When something goes wrong
 If something unexpected fails, ZeroNode keeps running and saves a **problem report** on your computer (your
@@ -400,7 +462,7 @@ fix. **📊 Data usage** shows what ZeroNode sent and received today, over the l
 (counted on your computer only).
 
 ### Use ZeroNode from a browser (web interface)
-**Settings → Appearance & system → 🌐 Web interface → turn on** and choose a password (at least 10 characters).
+**Settings → 🖥 Web interface → turn on** and choose a password (at least 10 characters).
 
 - **This computer only** (the default): open `http://127.0.0.1:8765` in a browser on the same computer.
 - **Devices in my home network**: other devices at home open `https://<this computer's address>:8765`. The browser
@@ -412,6 +474,14 @@ Websites made with ZeroNode and the website editor still open only in the deskto
 
 > ⚠ **Never make it reachable from the internet** — don't forward its port on your router, no DMZ, no reverse proxy.
 > Away from home, connect to your home network with a VPN (WireGuard, Tailscale) or an SSH tunnel.
+
+### On your phone
+Open the web interface on your phone (in your home network, or through your VPN). It switches to a phone layout:
+tabs at the bottom (Home · Chats · Files · More), lists full screen, and **←** to go back. **Install ZeroNode on this
+phone** adds it to your home screen like an app — on Android with the browser's install button, on iPhone with
+Share → *Add to Home Screen*. Nothing is kept on the phone; when your ZeroNode isn't reachable it tells you.
+In the home network the address uses ZeroNode's own certificate, so some browsers only offer *Add to Home screen*
+instead of a full install — it works the same.
 
 ### Run ZeroNode on a home server
 On a Debian 12/13 machine or container (for example a Proxmox LXC): download the release's `zeronode-source.zip`,
@@ -436,13 +506,13 @@ updates install themselves.
 | 💾 Full backup | Identity, friends, chats, groups, settings, websites and blogs in one encrypted file (⋯ menu or Settings → Your address). Restoring creates a separate identity |
 | 🌍 Language | Deutsch, Español, Français, Magyar for the window's navigation, toolbar, menu, input bar, page titles and the Home page |
 | Identities | Separate identities (keys, friends, chats) — e.g. one for a public site. Switching restarts ZeroNode |
-| 📂 Downloads folder | Where downloaded files are saved (Settings → Network). Files you downloaded before stay where they are |
+| 📂 Downloads folder | Where downloaded files are saved (Settings → Files & downloads). Files you downloaded before stay where they are |
 | ⬇⬆ Bandwidth / ⏯ | Download and upload limits; pause and resume every transfer |
 | 🎨 Theme & text size | Dark or light; page text 90–150 % |
 | 🗕 Keep running in the background / 🚀 Start with the computer | On by default: closing the window keeps ZeroNode running (tray icon on Windows, minimized to the taskbar elsewhere). Start it (in the background) when you log in |
 
 The **welcome guide** (name → contact link with QR code → first friend) appears on the first start; Settings →
-Appearance & system shows it again. Your **contact link has a QR code** on Home, too.
+Layout & look shows it again. Your **contact link has a QR code** on Home, too.
 
 Optional extras (installed with `pip install …` in ZeroNode's Python, not needed otherwise): `sounddevice` (recording voice messages on Windows/macOS — Linux can use `arecord`), `PyMuPDF` (PDF page
 previews; without it you get a safe summary of the PDF).
@@ -451,7 +521,7 @@ previews; without it you get a safe summary of the PDF).
 **⋯ → Back up identity…** saves a password-protected copy of your address and keys; **⋯ → Restore
 identity…** brings it back on a new computer.
 
-**🛟 Backup kept by friends** (Settings → Your address & backup): your full backup — identity, friends, chats,
+**🛟 Backup kept by friends** (Settings → You & your devices): your full backup — identity, friends, chats,
 groups — encrypted with a password you choose and stored on the friends you pick (2–3 is good). Friends can't read
 it; friends who are offline get it when they're next online. On a new computer: **🛟 Restore from a friend**, paste
 **one** of those friends' contact links and the password — the friend has to be online. Use a long password: it

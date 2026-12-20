@@ -20,6 +20,9 @@ content. All of these licenses are compatible with the GPL v3.
 | **Pillow** | MIT-CMU (HPND) | |
 | **certifi** | MPL-2.0 | Mozilla's list of trusted certificate authorities, used when the system's list can't be found. Source: <https://github.com/certifi/python-certifi> |
 | **tkinterdnd2** / **tkdnd** | MIT / BSD-style (Tcl license) | Drag & drop of files onto the window. Source: <https://github.com/Eliav2/tkinterdnd2>, <https://github.com/petasis/tkdnd> |
+| **pywebview** (Windows build only) | BSD-3-Clause | The window of the new interface. Source: <https://github.com/r0x0r/pywebview> |
+| **pythonnet**, **clr_loader** (Windows build only) | MIT | Used by pywebview to reach Windows' web view. |
+| Microsoft **WebView2** SDK files (Windows build only) | Microsoft WebView2 SDK license (redistributable) | The small loader files pywebview ships; the web view itself is part of Windows (Edge WebView2 runtime) and isn't bundled. On Linux the system's own GTK and WebKitGTK are used — nothing is bundled. |
 | **pystray** (Windows build only) | LGPL-3.0 | You may replace it: the complete source of ZeroNode and the build script (`packaging/build.py`) are public, so the app can be rebuilt with a modified pystray. |
 | **PyInstaller** bootloader (used to build the apps) | GPL-2.0 with the bootloader exception | The exception allows bundling programs under any license. |
 

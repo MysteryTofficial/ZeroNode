@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pytest ruff
       - name: Lint (undefined names / syntax)
-        run: ruff check --select F,E9 zeronode.py zeronode_parts packaging/build.py packaging/release.py
+        run: ruff check --select F,E9 --target-version py310 zeronode.py zeronode_parts packaging/build.py packaging/release.py
       - name: Self-test + live end-to-end test (3 real nodes)
         run: python -m pytest -q tests
 
@@ -51,3 +51,10 @@ jobs:
       - name: UI smoke test (Windows desktop)
         if: runner.os == 'Windows'
         run: python zeronode.py --ui-smoke
+      # The new interface in real browser engines (Chromium ≈ WebView2 on Windows, WebKit ≈ WebKitGTK on Linux).
+      - name: New interface in browsers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install pytest playwright
+          python -m playwright install --with-deps chromium webkit
+          python -m pytest -q tests/test_webui.py

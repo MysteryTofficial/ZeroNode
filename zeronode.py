@@ -84,7 +84,7 @@ import zlib
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 import urllib.parse
@@ -139,6 +139,7 @@ except ImportError:  # pragma: no cover - GUI simply unavailable on this host
     tkfont = None  # type: ignore[assignment]
     ttk = None  # type: ignore[assignment]
     TK_AVAILABLE = False
+TCL_ERRORS: tuple[type[BaseException], ...] = (tk.TclError,) if TK_AVAILABLE else ()  # timers that run everywhere
 
 # NOTE: tkinterweb calls sys.exit() from its own import error handler, which is
 # why SystemExit is caught here as well — a broken web engine must degrade into
@@ -268,7 +269,7 @@ def app_resource_dir() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     return Path(meipass) if meipass else Path(__file__).resolve().parent
 DOWNLOADS_DIR = ZERONODE_HOME / "downloads"
-OLD_DOWNLOAD_DIRS: list[Path] = []   # earlier downloads folders (Settings → Network → Downloads folder)
+OLD_DOWNLOAD_DIRS: list[Path] = []   # earlier downloads folders (Settings → Files & downloads → Downloads folder)
 ZERONODE_BASE_HOME = ZERONODE_HOME
 CLEARNET_PROFILE_DIR = "clearnet"  # removed mode; old data there is left alone
 
@@ -4930,6 +4931,14 @@ def _render_emoji_with_font(key: str) -> Optional[bytes]:
     return None
 
 
+def emoji_text(key: str) -> str:
+    """The emoji itself, as text ("1f62e" → 😮; "1f44d-1f3fd" → 👍🏽)."""
+    try:
+        return "".join(chr(int(part, 16)) for part in key.split("-"))
+    except ValueError:
+        return ""
+
+
 def emoji_png(key: str) -> Optional[bytes]:
     """PNG for an emoji key: bundled, else drawn from a system colour emoji font, else None."""
     if not _EMOJI_KEY_RE.match(key):
@@ -5003,13 +5012,16 @@ def clean_attachment(obj: Any) -> Optional[dict[str, Any]]:
 
 def encode_chat_body(text: str, attach: Optional[dict[str, Any]] = None, reply: Optional[dict[str, Any]] = None,
                      op: Optional[dict[str, Any]] = None, poll: Optional[dict[str, Any]] = None,
-                     event: Optional[dict[str, Any]] = None) -> str:
-    """Group-chat body: plain text, or a small JSON object when a file/meme, a reply quote or a
-    reaction/edit/delete is attached (inside the encrypted body: non-members never see any of it)."""
+                     event: Optional[dict[str, Any]] = None, channel: str = "") -> str:
+    """Group-chat body: plain text, or a small JSON object when a file/meme, a reply quote, a
+    reaction/edit/delete or a channel is attached (inside the encrypted body: non-members never see any of it)."""
     text = clean_chat_text(text)
-    if attach is None and reply is None and op is None and poll is None and event is None:
+    channel = channel if _is_hex(channel, 64) else ""
+    if attach is None and reply is None and op is None and poll is None and event is None and not channel:
         return text
     body: dict[str, Any] = {"zn": 1, "text": text}
+    if channel:
+        body["ch"] = channel  # which channel (none = #general; older versions show it in their one chat)
     if poll is not None:
         body["poll"] = poll
     if event is not None:
@@ -5023,9 +5035,46 @@ def encode_chat_body(text: str, attach: Optional[dict[str, Any]] = None, reply: 
     return json.dumps(body, separators=(",", ":"))
 
 
-GROUP_OP_KINDS = ("react", "edit", "delete", "vote", "rsvp", "ttl", "remove_file", "owner", "mode")
+GROUP_OP_KINDS = ("react", "edit", "delete", "vote", "rsvp", "ttl", "remove_file", "owner", "mode", "channel", "role")
+# Roles: the owner and admins can do everything; custom roles (ordered by rank) and "everyone" get the rights below.
+# Like channels they're signed "role" ops every member replays in time order — a message counts with the rights its
+# author had when it was sent. Only rights every member's ZeroNode can enforce are offered (every member holds the
+# group key, so there are no hidden channels).
+ROLE_MAX = 20
+EVERYONE_ROLE = "0" * 64   # the "everyone" role (and "no role" when assigning)
+ROLE_PERMS: tuple[tuple[str, str, str, str], ...] = (
+    ("send", "Talking", "Send messages", "in #general and the channels everyone can write in"),
+    ("files", "Talking", "Share files and photos in chats", ""),
+    ("react", "Talking", "React to messages", ""),
+    ("polls", "Talking", "Make polls and events", ""),
+    ("mention_all", "Talking", "Mention @everyone", "notifies the whole group"),
+    ("slow", "Organising", "Ignore slow mode", ""),
+    ("channels", "Organising", "Create, edit and remove channels", ""),
+    ("timer", "Organising", "Set disappearing messages and who can write", ""),
+    ("delete", "Moderating", "Remove other people's messages and files", "not the owner's or admins'"),
+    ("kick", "Moderating", "Remove members", "not the owner or admins, nor people with a higher role"),
+    ("ban", "Moderating", "Ban and unban members", "they can't come back with an old invite"),
+    ("roles", "Moderating", "Manage roles", "only roles below their own, and only rights they have themselves"),
+)
+ROLE_PERM_KEYS = tuple(k for k, *_ in ROLE_PERMS)
+EVERYONE_DEFAULT_PERMS = ("send", "files", "react", "polls")
+ROLE_COLORS = (("#F5B84B", "amber"), ("#4ADE80", "green"), ("#60A5FA", "blue"), ("#C4A5FF", "violet"),
+               ("#F472B6", "pink"), ("#2DD4BF", "teal"), ("#FB923C", "orange"), ("#9AA6B8", "grey"))
+STAFF_PERMS = ("channels", "timer", "delete", "kick", "ban", "roles")   # rights that open the admin panel
+# Channels: more chats in one group (#general is the group's original chat). Made, changed and removed by the owner
+# and admins with a signed "channel" op; each message names its channel ("ch"). Older versions show them all in one chat.
+CHANNEL_MAX = 30
+CHANNEL_WHO = (("all", "everyone"), ("admins", "only owner & admins"))
+
+
+def clean_channel_name(name: Any) -> str:
+    """"Trip planning!" → "trip-planning" (letters, digits, - and _; at most 32)."""
+    text = re.sub(r"[\s]+", "-", str(name or "").strip().lower().lstrip("#"))
+    return re.sub(r"-{2,}", "-", re.sub(r"[^\w-]", "", text)).strip("-_")[:32]
 # Who may write in the group chat: everyone / only the owner and admins / everyone, but one message per 30 s or 5 min.
 GROUP_CHAT_MODES = ("open", "announce", "slow30", "slow300")
+GROUP_CHAT_MODE_LABELS = (("open", "everyone can write"), ("announce", "only owner & admins write"),
+                          ("slow30", "slow mode 30 s"), ("slow300", "slow mode 5 min"))
 FORUM_UPVOTE = "👍"
 NO_OWNER = "0" * 64  # an "owner" hand-over to nobody: the group continues without an owner
 GROUP_TTL_CHOICES = (0, 3600, 86400, 604800)
@@ -5133,6 +5182,8 @@ def decode_chat_extra(body: str) -> dict[str, Any]:
             reply = data.get("reply")
             if isinstance(reply, dict) and _is_hex(str(reply.get("id", "")), 64):
                 out["reply"] = {"id": str(reply["id"]), "text": clean_chat_text(reply.get("text", ""))[:140]}
+            if _is_hex(str(data.get("ch", "")), 64):
+                out["ch"] = str(data["ch"])
             poll = data.get("poll")
             if isinstance(poll, dict) and isinstance(poll.get("options"), list):
                 options = [clean_chat_text(o)[:80] for o in poll["options"][:10] if clean_chat_text(o)]
@@ -5170,6 +5221,29 @@ def decode_chat_extra(body: str) -> dict[str, Any]:
                 elif op["kind"] == "mode":
                     if op.get("value") in GROUP_CHAT_MODES:
                         out["op"] = dict(clean, value=op["value"])
+                elif op["kind"] == "channel":
+                    name = clean_channel_name(op.get("name"))
+                    if op.get("action") == "delete" or (op.get("action") == "set" and name):
+                        roles = [r for r in (op.get("roles") or [])[:ROLE_MAX] if _is_hex(str(r), 64)] \
+                            if isinstance(op.get("roles"), list) else []
+                        out["op"] = dict(clean, action=op["action"], name=name,
+                                         topic=clean_chat_text(op.get("topic", ""))[:120],
+                                         who=op.get("who") if op.get("who") in ("admins", "roles") else "all",
+                                         roles=[str(r) for r in roles])
+                elif op["kind"] == "role":
+                    action = op.get("action")
+                    perms = [p for p in ROLE_PERM_KEYS if p in (op.get("perms") or [])] \
+                        if isinstance(op.get("perms"), list) else []
+                    name = clean_chat_text(op.get("name", ""))[:32]
+                    with contextlib.suppress(TypeError, ValueError):
+                        rank = max(-1000, min(1000, int(op.get("rank", 0))))
+                        color = op.get("color") if op.get("color") in dict(ROLE_COLORS) else ROLE_COLORS[-1][0]
+                        if action == "set" and (name or op["id"] == EVERYONE_ROLE):
+                            out["op"] = dict(clean, action="set", name=name, perms=perms, rank=rank, color=color)
+                        elif action == "delete" and op["id"] != EVERYONE_ROLE:
+                            out["op"] = dict(clean, action="delete")
+                        elif action == "assign" and _is_hex(str(op.get("who", "")), 64):
+                            out["op"] = dict(clean, action="assign", who=str(op["who"]))
                 else:
                     out["op"] = clean
     return out
@@ -6771,10 +6845,13 @@ def html_to_text(html: str) -> tuple[str, str]:
 
 
 from zeronode_parts.webui import (  # noqa: E402 - the web interface (browser access to this ZeroNode)
-    WEB_DEFAULT_PORT, WEB_DISCLAIMER, WebBackend, WebServer, ensure_tls_certificate, hash_web_password,
+    MEDIA_MIME, WEB_DEFAULT_PORT, WEB_DISCLAIMER, WebBackend, WebServer, ensure_tls_certificate, hash_web_password,
     lan_addresses,
 )
 from zeronode_parts.webui import tls_context as web_tls_context  # noqa: E402
+from zeronode_parts.drops import (  # noqa: E402 - drop links for people without ZeroNode
+    DROP_DOWNLOAD_CHOICES, DROP_EXPIRY_CHOICES, DropServer, drop_is_open, hash_drop_password,
+)
 from zeronode_parts.media import (  # noqa: E402 - stdlib-only helpers, moved out of this file
     VoiceRecorder, is_voice_attachment, pdf_first_page_png, pdf_summary, play_audio, wav_info, wav_waveform_png,
 )
@@ -6838,6 +6915,15 @@ def folder_file_path(root: Path, rel: str) -> Optional[Path]:
     return target
 
 
+CLOUD_KEEP_S = 30 * 86400   # personal cloud: old versions and deleted files are kept this long
+
+
+def cloud_pair_id(cloud: str, a: str, b: str) -> str:
+    """The folder id two of your devices use for one cloud folder (the same on both, so a pair is set up once)."""
+    low, high = sorted((a, b))
+    return hashlib.sha256(f"zn-cloud|{cloud}|{low}|{high}".encode()).hexdigest()[:16]
+
+
 def conflict_name(rel: str, who: str) -> str:
     stem, dot, ext = rel.rpartition(".") if "." in rel.rsplit("/", 1)[-1] else (rel, "", "")
     stamp = datetime.now().strftime("%Y-%m-%d %H%M")
@@ -6871,10 +6957,12 @@ class SharedFolders:
         with self._lock:
             return list(self._items.items())
 
-    def add(self, fid: str, friend: str, name: str, path: str, state: str) -> None:
+    def add(self, fid: str, friend: str, name: str, path: str, state: str, cloud: str = "") -> None:
         with self._lock:
             self._items[fid] = {"friend": friend, "name": clean_display_name(name) or "Shared folder", "path": path,
                                 "state": state, "index": {}, "base": {}, "deleted": {}, "synced": 0.0}
+            if cloud:
+                self._items[fid]["cloud"] = cloud  # personal cloud: the same folder on each of your linked devices
             self.save()
 
     def remove(self, fid: str) -> None:
@@ -7196,6 +7284,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_sound": "chime",     # sound for a new message: "chime" / "pop" / "off"
     "quiet_hours": "",           # "22-7" = no sounds or pop-ups from 22:00 to 07:00 ("" = never quiet)
     "muted_chats": [],           # "friend:<id>" / "group:<id>": no sound or pop-up (unread counts still show)
+    "drops": [],                 # drop links: {token, name, path, size, expires, max, count, back, pw, sender, onion, key, …}
+    "scheduled": [],             # messages to send later: {id, chat, channel, text, at, made} (sent by this ZeroNode)
+    "my_reminders": [],          # "remind me" on a message: {id, page, chat_name, text, at}
+    "web_previews": False,       # previews of https:// links in chats, fetched through Tor (off: a button per link)
+    "pinned_chats": [],          # "friend:<id>" / "group:<id>": shown under 📌 Pinned in the new interface's sidebar
+    "detail_level": "simple",    # "simple" = plain words · "advanced" = technical facts shown in place
+    "ui_engine": "new",          # "new" = the new interface in its own window · "classic" = the old window
     "web_ui": False,             # the web interface (use ZeroNode from a browser) — needs web_password
     "web_bind": "local",         # "local" = this computer only (http://127.0.0.1) · "lan" = home network (HTTPS)
     "web_port": WEB_DEFAULT_PORT,
@@ -7214,8 +7309,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "seed_pause_downloading": False,  # don't seed while your own downloads are running (faster downloads)
     "transfers_paused": False,
     "bridges": "",               # "", "snowflake", "obfs4", "webtunnel" (used when Tor starts)
-    "theme": "dark",             # "dark" / "light"
+    "theme": "dark",             # "dark" / "light" / "contrast" / "system" (new interface: follows the computer)
     "text_scale": 100,           # page text size in %
+    "accent": "blue",            # new interface: accent colour (see LOOK_ACCENTS)
+    "font": "system",            # new interface: "system" / "inter" / "readable" (Atkinson Hyperlegible)
+    "message_style": "lines",    # new interface: "lines" (like Discord) / "bubbles"
+    "density": "comfortable",    # new interface: "comfortable" / "compact"
+    "details_panel": "remember", # new interface: chat ⓘ Details — "remember" (as you left it) / "always" / "never"
+    "start_page": "home",        # new interface: "home" / "chats" / "global_index" / "last" (where you left off)
+    "nav_order": [],             # new interface: order of the sidebar's entries (see NAV_ARRANGEABLE)
+    "nav_hidden": [],            # new interface: sidebar entries you hid (still reachable by search / address)
     "stealth": False,            # only approved friends can reach our onion (Tor client auth)
     "first_run_done": False,
     "legal_accepted": 0,         # LEGAL_VERSION the user agreed to (the notice is shown again when it changes)
@@ -7247,9 +7350,84 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+SCHEDULE_MAX = 50
+REMINDER_MAX = 100
+
+
+def schedule_choices(now: datetime) -> list[tuple[float, str]]:
+    """The quick choices of "Send later" and "Remind me": in 1 h, in 3 h, tonight, tomorrow morning, Monday."""
+    out = [(now + timedelta(hours=1), "In 1 hour"), (now + timedelta(hours=3), "In 3 hours")]
+    tonight = now.replace(hour=20, minute=0, second=0, microsecond=0)
+    if tonight - now > timedelta(minutes=30):
+        out.append((tonight, "Tonight at 20:00"))
+    out.append(((now + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0), "Tomorrow at 08:00"))
+    monday = (now + timedelta(days=(7 - now.weekday()) % 7 or 7)).replace(hour=9, minute=0, second=0, microsecond=0)
+    out.append((monday, "Monday at 09:00"))
+    return [(dt.timestamp(), label) for dt, label in out]
+
+
+def parse_when(text: str) -> Optional[float]:
+    """"2026-12-24 18:30" (or the browser's "2026-12-24T18:30") → a timestamp."""
+    raw = str(text or "").strip().replace("T", " ")[:16]
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d %H:%M").timestamp()
+    except ValueError:
+        return None
+
+
+def when_label(ts: float, now: Optional[float] = None) -> str:
+    """today 20:00 · tomorrow 08:00 · Mon 09:00 · Tue 24 Dec 18:30."""
+    when, today = datetime.fromtimestamp(ts), datetime.fromtimestamp(now if now is not None else time.time())
+    days = (when.date() - today.date()).days
+    clock = when.strftime("%H:%M")
+    if days == 0:
+        return f"today {clock}"
+    if days == 1:
+        return f"tomorrow {clock}"
+    if 1 < days < 7:
+        return f"{when.strftime('%a')} {clock}"
+    return when.strftime("%a %d %b %H:%M")
+
+
 QUIET_HOURS_CHOICES = (("", "off"), ("22-7", "22:00–07:00"), ("23-8", "23:00–08:00"), ("0-9", "00:00–09:00"),
                        ("21-9", "21:00–09:00"))
 NOTIFY_SOUNDS = (("chime", "🎐 chime"), ("pop", "🫧 pop"), ("off", "🔇 off"))
+
+# The new interface's look (Settings → Layout & look). Colours themselves live in zeronode_parts/webui_assets.py.
+LOOK_ACCENTS = ("blue", "violet", "green", "teal", "orange", "pink", "red")
+LOOK_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
+    "theme": (("dark", "dark"), ("light", "light"), ("system", "like my computer"), ("contrast", "high contrast")),
+    "font": (("system", "system font"), ("inter", "Inter"), ("readable", "easy to read")),
+    "message_style": (("lines", "lines (like Discord)"), ("bubbles", "bubbles")),
+    "density": (("comfortable", "comfortable"), ("compact", "compact")),
+    "details_panel": (("remember", "as I left it"), ("always", "always open"), ("never", "never")),
+    "start_page": (("home", "Home"), ("chats", "Chats"), ("global_index", "Files"), ("last", "where I left off")),
+}
+LOOK_KEYS = ("theme", "accent", "font", "message_style", "density", "text_scale")
+LOOK_PRESETS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
+    ("zeronode", "ZeroNode", "dark and blue — the default",
+     {"theme": "dark", "accent": "blue", "font": "system", "message_style": "lines", "density": "comfortable", "text_scale": 100}),
+    ("midnight", "Midnight", "dark and violet, chat bubbles",
+     {"theme": "dark", "accent": "violet", "font": "inter", "message_style": "bubbles", "density": "comfortable", "text_scale": 100}),
+    ("daylight", "Daylight", "light, chat bubbles",
+     {"theme": "light", "accent": "blue", "font": "system", "message_style": "bubbles", "density": "comfortable", "text_scale": 100}),
+    ("forest", "Forest", "dark and green, calm",
+     {"theme": "dark", "accent": "green", "font": "system", "message_style": "lines", "density": "comfortable", "text_scale": 100}),
+    ("power", "Power user", "compact — more on the screen",
+     {"theme": "dark", "accent": "teal", "font": "inter", "message_style": "lines", "density": "compact", "text_scale": 90}),
+    ("clear", "Easy to read", "light, larger text, a clear font",
+     {"theme": "light", "accent": "blue", "font": "readable", "message_style": "bubbles", "density": "comfortable", "text_scale": 115}),
+    ("contrast", "High contrast", "black and yellow, larger text",
+     {"theme": "contrast", "accent": "blue", "font": "readable", "message_style": "lines", "density": "comfortable", "text_scale": 115}),
+)
+# Sidebar entries you can move and hide (Settings and Help stay at the bottom; Home can't be hidden).
+NAV_ARRANGEABLE = ("home", "directory", "chats", "inbox", "friends", "global_index", "sites", "pinned", "groups_root")
+
+
+def nav_arrangement(saved: Any) -> list[str]:
+    """The sidebar's order: the saved one, then any entries it doesn't mention (in the default order)."""
+    order = [i for i in dict.fromkeys(saved if isinstance(saved, list) else []) if i in NAV_ARRANGEABLE]
+    return order + [i for i in NAV_ARRANGEABLE if i not in order]
 
 
 def quiet_hours_active(spec: str, now: Optional[datetime] = None) -> bool:
@@ -7940,6 +8118,50 @@ def sanitize_remote_site_html(html: str) -> str:
     html = _REMOTE_STRIP_TAG_RE.sub("", html)
     html = _REMOTE_EVENT_ATTR_RE.sub(" ", html)
     return _REMOTE_BAD_URL_RE.sub(r"\1=\2#\2", html)
+
+
+_WEB_SITE_TAG_RE = re.compile(r"<(a|area|img|link|source|video|audio|track|image)\b[^>]*>", re.IGNORECASE)
+_WEB_SITE_ATTR_RE = re.compile(r"""(\s)(href|src|srcset|poster)(\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
+
+
+def web_site_target(value: str, host: str, slug: str, served: str, resource: bool) -> str:
+    """One link or file reference of a site page, for the new interface: inside the site → its zn:// address (a link,
+    which ZeroNode opens) or /site?… (a picture/stylesheet, fetched over ZeroNode); anything else is dropped."""
+    text = html_unescape(value).strip()
+    if not text or text.startswith("#"):
+        return text
+    low = text.lower()
+    if low.startswith(SITE_URL_PREFIX):
+        absolute = text
+    elif re.match(r"^[a-z][a-z0-9+.-]*:", low):
+        return "" if resource else text  # (a web link: ZeroNode refuses to open it, with a note — a picture: dropped)
+    else:
+        if text.startswith("/") and not text.startswith("//"):  # root-relative: the site's own root, like on the web
+            text = text.lstrip("/")
+            served = ""
+        joined = urljoin(f"http://zn.invalid/{host}/{slug}/{served}", text)
+        if not joined.startswith(f"http://zn.invalid/{host}/{slug}/") and joined != f"http://zn.invalid/{host}/{slug}":
+            return ""  # (climbs out of the site)
+        absolute = SITE_URL_PREFIX + joined[len("http://zn.invalid/"):]
+    if parse_site_url(absolute) is None:
+        return ""
+    return "/site?r=1&u=" + quote(absolute, safe="") if resource else absolute
+
+
+def web_site_html(html: str, host: str, slug: str, served: str) -> str:
+    """A cleaned site page, with every reference rewritten for the new interface (see web_site_target)."""
+    def tag(match: "re.Match[str]") -> str:
+        name = match.group(1).lower()
+
+        def attr(m: "re.Match[str]") -> str:
+            which = m.group(2).lower()
+            if which == "srcset":
+                return ""  # (several pictures in one attribute: not needed, simply left out)
+            resource = name != "a" and name != "area"
+            target = web_site_target(m.group(4).strip("\"'"), host, slug, served, resource)
+            return f'{m.group(1)}{m.group(2)}="{html_escape(target)}"' if target else ""
+        return _WEB_SITE_ATTR_RE.sub(attr, match.group(0))
+    return _WEB_SITE_TAG_RE.sub(tag, html)
 
 
 def prepare_site_html(html: str, host: str, slug: str) -> str:
@@ -9124,7 +9346,8 @@ class ContentDiscovery:
         if self._banned_locally(group_id):
             # A banned member only listens to its own pardon — everything else is ignored
             # so it cannot escape the ban by adopting a rotated secret.
-            if action == "unban" and target == self._node_id and governance_authorized(role, "unban"):
+            if action == "unban" and target == self._node_id and (governance_authorized(role, "unban") or role_may_govern(
+                    self._group_manager.get(group_id), self._group_manager, author, "unban", target)):
                 self._group_manager.gov_remember(group_id, envelope)
                 self._group_manager.apply_remote_governance(group_id, "unban", target, None, author)
                 self._post_log("net", "You were unbanned and can take part in the group again.")
@@ -9133,7 +9356,8 @@ class ContentDiscovery:
                     listener(group_id)
                 self._on_change()
             return
-        if not governance_authorized(role, action):
+        if not governance_authorized(role, action) and not role_may_govern(
+                self._group_manager.get(group_id), self._group_manager, author, action, target):
             self._post_log("err", f"{peer.short_id} ({role}) tried '{action}' without authority — ignored.")
             return
         self._group_manager.gov_remember(group_id, envelope)  # passed on to members who missed it
@@ -10599,6 +10823,11 @@ class TransportStats:
             self._last_sample_at = now
             return rx_bps, tx_bps
 
+    def totals(self) -> tuple[int, int]:
+        """Bytes received and sent since start (never reset — for meters that keep their own history)."""
+        with self._lock:
+            return self._rx_total, self._tx_total
+
     def mode_info(self) -> dict[str, Any]:
         with self._lock:
             return dict(TRANSPORT_MODES[self.mode])
@@ -11022,6 +11251,34 @@ class TorTransportManager:
                 writer.close()
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
+
+    async def add_drop_onion(self, local_port: int, key_spec: str = "NEW:ED25519-V3",
+                             timeout: float = 15.0) -> Optional[tuple[str, str]]:
+        """An extra onion service (port 80 → the drop server) — its own address, unlinkable to ours. Lives on the held
+        control session, so Tor removes it when ZeroNode stops. → (service id, key to bring it back later)."""
+        if not self.control_alive() or not re.fullmatch(r"NEW:ED25519-V3|ED25519-V3:[A-Za-z0-9+/=]{40,120}", key_spec):
+            return None
+        reader, writer = self._control  # type: ignore[misc]
+        async with self._control_lock:
+            try:
+                lines = await asyncio.wait_for(self._control_command(
+                    reader, writer, f"ADD_ONION {key_spec} Port=80,127.0.0.1:{int(local_port)}"), timeout=timeout)
+            except Exception:
+                return None
+        kv = parse_tor_control_kv_lines(lines)
+        sid = kv.get("ServiceID", "")
+        if not re.fullmatch(r"[a-z2-7]{56}", sid):
+            return None
+        key = kv.get("PrivateKey", "")
+        return sid, (key if key.startswith("ED25519-V3:") else key_spec)
+
+    async def del_drop_onion(self, service_id: str) -> None:
+        if not self.control_alive() or not re.fullmatch(r"[a-z2-7]{56}", service_id):
+            return
+        reader, writer = self._control  # type: ignore[misc]
+        async with self._control_lock:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self._control_command(reader, writer, f"DEL_ONION {service_id}"), timeout=5.0)
 
     def control_alive(self) -> bool:
         control = getattr(self, "_control", None)
@@ -12498,6 +12755,9 @@ async def tor_https_get(
     max_redirects: int = 5,
     on_chunk: Optional[Callable[[bytes, Optional[int]], None]] = None,
     redirect_to: Optional[dict[str, str]] = None,
+    isolation_key: str = "zn-update-check",
+    user_agent: str = "",
+    truncate: bool = False,
 ) -> tuple[int, bytes]:
     """
     Minimal HTTPS GET that runs *entirely inside Tor* (SOCKS5 with remote DNS,
@@ -12515,13 +12775,13 @@ async def tor_https_get(
         host = parsed.hostname
         port = parsed.port or 443
         path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        reader, writer = await tor.open_stream(host, port, isolation_key="zn-update-check", timeout=30.0, via_exit=True)
+        reader, writer = await tor.open_stream(host, port, isolation_key=isolation_key, timeout=30.0, via_exit=True)
         try:
             await asyncio.wait_for(writer.start_tls(ssl_context, server_hostname=host), timeout=30.0)
             lines = [
                 f"GET {path} HTTP/1.1",
                 f"Host: {host}",
-                f"User-Agent: {UPDATE_HTTP_USER_AGENT}",
+                f"User-Agent: {user_agent or UPDATE_HTTP_USER_AGENT}",
                 "Accept-Encoding: identity",
                 "Connection: close",
             ]
@@ -12555,16 +12815,22 @@ async def tor_https_get(
 
             declared_text = response_headers.get("content-length", "")
             declared = int(declared_text) if declared_text.isdigit() else None
-            if declared is not None and declared > max_bytes:
+            if declared is not None and declared > max_bytes and not truncate:
                 raise RuntimeError(f"response too large ({declared} bytes)")
             chunked = "chunked" in response_headers.get("transfer-encoding", "").lower()
             body = bytearray()
             received = 0
 
+            class _Enough(Exception):
+                pass
+
             def _emit(chunk: bytes) -> None:
                 nonlocal received
                 received += len(chunk)
                 if received > max_bytes:
+                    if truncate:  # only the beginning is wanted (a link preview): keep it and stop reading
+                        body.extend(chunk[:max(0, len(chunk) - (received - max_bytes))])
+                        raise _Enough
                     raise RuntimeError("response exceeded size limit")
                 if on_chunk is not None:
                     on_chunk(chunk, declared)
@@ -12574,40 +12840,49 @@ async def tor_https_get(
             async def _read(n: int) -> bytes:
                 return await asyncio.wait_for(reader.read(n), timeout=timeout)
 
-            if chunked:
-                while True:
-                    size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout)
-                    size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
-                    if size == 0:
-                        break
-                    remaining = size
-                    while remaining:
-                        piece = await _read(min(remaining, 65536))
-                        if not piece:
-                            raise RuntimeError("truncated chunked body")
-                        remaining -= len(piece)
-                        _emit(piece)
-                    await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
-            elif declared is not None:
-                remaining = declared
-                while remaining:
-                    piece = await _read(min(remaining, 65536))
-                    if not piece:
-                        raise RuntimeError("truncated body")
-                    remaining -= len(piece)
-                    _emit(piece)
-            else:
-                while True:
-                    piece = await _read(65536)
-                    if not piece:
-                        break
-                    _emit(piece)
+            try:
+                await _read_body(reader, chunked, declared, _read, _emit, timeout)
+            except _Enough:
+                pass
             return status, bytes(body)
         finally:
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
     raise RuntimeError("too many redirects")
+
+
+async def _read_body(reader: asyncio.StreamReader, chunked: bool, declared: Optional[int], _read: Any, _emit: Any,
+                     timeout: float) -> None:
+    """The body of an HTTP response (chunked, by Content-Length or until the connection closes), piece by piece."""
+    if chunked:
+        while True:
+            size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout)
+            size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+            if size == 0:
+                break
+            remaining = size
+            while remaining:
+                piece = await _read(min(remaining, 65536))
+                if not piece:
+                    raise RuntimeError("truncated chunked body")
+                remaining -= len(piece)
+                _emit(piece)
+            await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+    elif declared is not None:
+        remaining = declared
+        while remaining:
+            piece = await _read(min(remaining, 65536))
+            if not piece:
+                raise RuntimeError("truncated body")
+            remaining -= len(piece)
+            _emit(piece)
+    else:
+        while True:
+            piece = await _read(65536)
+            if not piece:
+                break
+            _emit(piece)
 
 
 async def fetch_latest_release(
@@ -12788,7 +13063,14 @@ th {{ color:{COLOR_MUTED}; font-size:12px; font-weight:bold; text-align:left; pa
 .gallery-row {{ margin:4px 0 8px 0; }}
 .meme {{ border:1px solid {COLOR_BORDER}; }}
 .emoji {{ vertical-align:middle; }}
+.emo {{ font-family:"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twemoji Mozilla", sans-serif; font-size:1.15em; }}
 .day {{ color:{COLOR_MUTED}; font-size:11px; text-align:center; margin:16px 0 4px; }}
+.chat-head {{ position:sticky; top:0; z-index:5; background-color:{COLOR_BG_DARK}; border-bottom:1px solid {COLOR_BORDER}; padding:6px 26px 8px; margin:0 0 6px 0; }}
+.chat-head p, .chat-head h3 {{ margin-left:0; margin-right:0; }}
+.chat-head p {{ margin-top:4px; margin-bottom:4px; }}
+.chat-more summary {{ cursor:pointer; color:{COLOR_ACCENT_CYAN}; margin:4px 0; }}
+.chat-more .more-body {{ max-height:55vh; overflow:auto; padding-bottom:6px; }}
+.web-only {{ display:none; }}
 """
 
 
@@ -12809,7 +13091,14 @@ def _link_list(links: tuple[tuple[str, str], ...]) -> str:
     items = "".join(
         f'<li style="margin:5px 0;"><a href="{url}">{label}</a></li>' for label, url in links
     )
-    return f"<ul>{items}</ul>"
+    return f'<ul class="actions">{items}</ul>'
+
+
+def _technical(content: str, ctx: dict[str, Any], label: str = "Technical details") -> str:
+    """Facts for IT people. Simple: behind a "Technical details" line. Advanced: shown in place."""
+    advanced = ctx.get("detail") == "advanced"
+    return (f'<details class="tech-more"{" open" if advanced else ""}><summary>{html_escape(label)}</summary>'
+            f"{content}</details>")
 
 
 def html_escape(text: Any) -> str:
@@ -12827,7 +13116,7 @@ def _kv_table(rows: tuple[tuple[str, str], ...]) -> str:
     cells = "".join(
         f'<tr><td class="k">{key}</td><td class="v mono">{value}</td></tr>' for key, value in rows
     )
-    return f"<table>{cells}</table>"
+    return f'<table class="kv">{cells}</table>'
 
 
 def _html_page(title: str, body: str) -> str:
@@ -12908,7 +13197,7 @@ def _peer_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
         title = f"PEER {node_id[:12]}"
         return title, _html_page(title, '<p class="empty">This peer is no longer known to the node.</p>')
     title = f"PEER {peer.short_id}"
-    body = _kv_table(
+    body = _technical(_kv_table(
         (
             ("Node id", f'<span title="{peer.node_id}">{peer.node_id}</span>'),
             ("Address", html_escape(peer.address)),
@@ -12917,7 +13206,7 @@ def _peer_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
             ("X25519 fp", fingerprint(peer.x_public_raw)),
             ("Session key", f"HKDF-SHA256 · {len(peer.session_key)} bytes · established"),
         )
-    )
+    ), ctx, "Technical details: id, address, keys, session")
     friends = ctx.get("friends")
     friend_state = friends.state(node_id) if friends is not None else ""
     info = (ctx.get("peer_info") or {}).get(node_id)
@@ -12967,6 +13256,18 @@ def _peer_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
 
 
 def _identity_body(ctx: dict[str, Any]) -> str:
+    plain = ("<p>This is who you are on ZeroNode: an address only you hold the keys to. Give friends your "
+             "<b>contact link</b> so they can add you.</p>" if ctx.get("onion_address") else
+             '<p class="muted">Your address appears as soon as ZeroNode is connected to Tor.</p>')
+    copy = (
+        f'<p><a href="p2p://copy/{html_escape(quote(ctx.get("contact", ""), safe=""))}">📋 Copy my contact link</a> '
+        '<span class="muted">(address + your name — friends paste it to add you)</span> &nbsp;·&nbsp; '
+        f'<a href="p2p://copy/{html_escape(ctx["onion_address"])}:{TOR_VIRTUAL_PORT}">copy the plain address</a></p>'
+        if ctx.get("onion_address") else "")
+    return plain + copy + _technical(_identity_table(ctx), ctx, "Technical details: keys, node id, protocol")
+
+
+def _identity_table(ctx: dict[str, Any]) -> str:
     return _kv_table(
         (
             ("Node id", ctx["node_id"]),
@@ -12982,18 +13283,17 @@ def _identity_body(ctx: dict[str, Any]) -> str:
                 if ctx.get("onion_address") else "not published (Tor not running, ControlPort unavailable, or --no-tor)",
             ),
         )
-    ) + (
-        f'<p><a href="p2p://copy/{html_escape(quote(ctx.get("contact", ""), safe=""))}">📋 Copy my contact link</a> '
-        '<span class="muted">(address + your name — friends paste it to add you)</span> &nbsp;·&nbsp; '
-        f'<a href="p2p://copy/{html_escape(ctx["onion_address"])}:{TOR_VIRTUAL_PORT}">copy the plain address</a></p>'
-        if ctx.get("onion_address") else ""
     )
 
 
 def _network_body(ctx: dict[str, Any]) -> str:
     saved = ctx.get("saved_peers") or []
     listen = int(ctx.get("listen_port") or 0)
-    return _kv_table(
+    plain = (f"<p>ZeroNode reaches everyone <b>only through Tor</b>, by their onion address — never by IP. Right now "
+             f"you're connected to <b>{len(ctx['peers'])}</b> {'person' if len(ctx['peers']) == 1 else 'people'}; "
+             f"{len(saved)} saved {'address reconnects' if len(saved) == 1 else 'addresses reconnect'} by "
+             "themselves.</p>")
+    return plain + _technical(_kv_table(
         (
             ("Network", "Tor only — peers are reached by .onion address, never by IP"),
             ("Listener", f"tcp/127.0.0.1:{listen} (only reachable through your onion service)" if listen else "starting…"),
@@ -13004,7 +13304,7 @@ def _network_body(ctx: dict[str, Any]) -> str:
              "peers may pass your onion address on (swarm discovery)"),
             ("Global swarm id", ctx["swarm_id"]),
         )
-    ) + (
+    ), ctx) + (
         "<h3>How to reach a peer</h3>"
         "<p>Paste the other node's <span class=\"v\">xxxx.onion</span> address into the "
         "<span class=\"v\">address bar</span>. After one connection the swarm introduces you to more peers, "
@@ -13048,7 +13348,7 @@ def _privacy_body(ctx: dict[str, Any]) -> str:
              "p2p://transport/install_tor"),
         )
     actions = _link_list(
-        install_links + (
+        (
             ("🔄 Rotate Tor circuits now (NEWNYM + new isolation epoch)", "p2p://transport/rotate"),
             ("🧅 Re-publish my onion service", "p2p://transport/republish"),
             ("🤝 Connect more .onion peers now (PEX top-up)", "p2p://transport/topup"),
@@ -13074,18 +13374,29 @@ def _privacy_body(ctx: dict[str, Any]) -> str:
         "(one <span class=\"v\">xxxx.onion[:port]</span> per line). Only onion addresses are accepted — "
         "a clearnet bootstrap would reveal your IP.</p>"
     )
+    plain = (f'<p>🧅 Tor: <b style="color:{COLOR_SUCCESS}">connected — your IP address is hidden</b></p>'
+             if ctx.get("tor_available") else
+             f'<p>🧅 Tor: <b style="color:{COLOR_ACCENT_AMBER}">not connected yet</b> — nothing is sent until it is.</p>')
     return (
-        status
-        + "<h3>Controls</h3>"
-        + actions
-        + bootstrap
+        plain + _link_list(install_links)
+        + _technical(status + "<h3>Controls</h3>" + actions + bootstrap, ctx,
+                     "Technical details: Tor, onion service, circuits, bootstrap peers")
         + '<p class="muted">ZeroNode is Tor-only: every connection goes through Tor, and if Tor is down nothing '
         "is sent (fail-closed). On networks that block Tor, start with --tor-bridges snowflake (or obfs4).</p>"
     )
 
 
 def _updates_body(ctx: dict[str, Any]) -> str:
-    return _kv_table(
+    pending, restart = ctx.get("update_pending", ""), ctx.get("update_restart", "")
+    action = ""
+    if restart:
+        action = (f'<div class="card">✔ <b>ZeroNode v{html_escape(restart)} is installed.</b> '
+                  '<a href="p2p://appupdate/restart">Restart now</a> — or it starts the next time you open ZeroNode.</div>')
+    elif pending:
+        action = (f'<div class="card">⬆ <b>ZeroNode v{html_escape(pending)} is available.</b> '
+                  '<a href="p2p://appupdate/install">Install it</a> (downloaded through Tor, checked against the '
+                  "release keys).</div>")
+    return action + _kv_table(
         (
             ("Current version", ctx["version"]),
             ("Update source", f"{GITHUB_OWNER}/{GITHUB_REPO}"),
@@ -13248,17 +13559,129 @@ def _transfers_table(ctx: dict[str, Any]) -> str:
     return f"<table>{header}{''.join(rows)}</table>"
 
 
+def _files_tabs(active: str, ctx: dict[str, Any]) -> str:
+    """The Files manager's tabs (the same on its three pages) and its main actions."""
+    shared = len(ctx.get("shared") or []) + len(ctx.get("group_shared") or [])
+    moving = sum(1 for r in (ctx.get("transfers") or []) if r.state == "active")
+    drops = sum(1 for d in (ctx.get("settings").get("drops") if ctx.get("settings") is not None else []) if drop_is_open(d))
+    tabs = (("global_index", f"I'm sharing · {shared}"), ("transfers", "Downloads & uploads" + (f" · {moving}" if moving else "")),
+            ("shared_with_me", "Shared with me"), ("drops", "Drop links" + (f" · {drops}" if drops else "")),
+            ("cloud", "☁ Personal cloud"))
+    row = " &nbsp;│&nbsp; ".join(f"<b>{html_escape(label)}</b>" if iid == active else
+                                 f'<a href="{page_address(iid)}">{html_escape(label)}</a>' for iid, label in tabs)
+    return (f'<p class="tabs">{row}</p>'
+            + _link_list((("📤 Share files", "p2p://share"), ("📦 Share a folder", "p2p://collection/new"),
+                          ("📂 Downloads folder", "p2p://downloads/open"))))
+
+
+def _cloud_body(ctx: dict[str, Any]) -> str:
+    """☁ Personal cloud: folders kept the same on all your linked devices."""
+    settings = ctx.get("settings")
+    devices = dict(settings.get("my_devices")) if settings is not None else {}
+    online = ctx.get("online") or set()
+    clouds: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for fid, item in ctx.get("folders") or []:
+        if item.get("cloud"):
+            clouds.setdefault(item["cloud"], []).append((fid, item))
+    parts = ['<p>Folders that stay the same on all your devices — like your own Dropbox, without a company in between. '
+             "Only your linked devices, end-to-end encrypted, over Tor.</p>"]
+    rows = [f'<tr><td>💻 <b>{html_escape(str(ctx.get("device_name") or "This computer"))}</b></td><td class="muted">this one</td></tr>']
+    for nid, device in devices.items():
+        rows.append(f'<tr><td>📱 <b>{html_escape(device.get("name") or nid[:8])}</b></td><td>'
+                    + (f'<span style="color:{COLOR_SUCCESS}">● online</span>' if nid in online else
+                       '<span class="muted">○ offline — catches up when it\'s back</span>') + "</td></tr>")
+    parts.append("<h3>Your devices</h3><table>" + "".join(rows) + "</table>")
+    if not devices:
+        parts.append('<p class="empty">Link your other computer (or your home server) first: Settings → You & your devices → '
+                     '“Link a new device”. Then add folders here.</p>')
+        return "".join(parts)
+    parts.append("<h3>Synced folders</h3>" + _link_list((("＋ Add a folder", "p2p://cloud/add"),)))
+    if not clouds:
+        parts.append('<p class="muted">No folders yet. Whatever you put in a cloud folder appears on your other devices; '
+                     "changes and deletions follow.</p>")
+    for cloud, items in clouds.items():
+        first = items[0][1]
+        states = []
+        for _fid, item in items:
+            nid = item["friend"]
+            name = html_escape((devices.get(nid) or {}).get("name") or nid[:8])
+            if item["state"] == "invited":
+                states.append(f"{name}: waiting for it to come online")
+            elif nid in online:
+                states.append(f"{name}: up to date" + (f" ({html_escape(_ago(item['synced']))})" if item.get("synced") else ""))
+            else:
+                states.append(f"{name}: offline" + (f" — last synced {html_escape(_ago(item['synced']))}" if item.get("synced") else ""))
+        files = first.get("index") or {}
+        size = sum(int(e[0]) for e in files.values())
+        conflicts = sorted(rel for rel in files if " (conflict " in rel)
+        parts.append(f'<div class="card"><b>☁ {html_escape(first["name"])}</b> <span class="muted">· {len(files)} file(s) · '
+                     f'{html_escape(format_bytes(size))}</span><br><span class="mono">{html_escape(first["path"])}</span><br>'
+                     f'<span class="muted">{" · ".join(states)}</span>'
+                     + "".join(f'<p class="warn">⚠ {html_escape(rel)} — changed on two devices; both versions are kept. '
+                               f'<a href="p2p://cloud/keep/{cloud}/{quote(rel, safe="")}">Keep both</a> · '
+                               f'<a href="p2p://cloud/use/{cloud}/{quote(rel, safe="")}">Use this version</a></p>'
+                               for rel in conflicts[:10])
+                     + f'<p><a href="p2p://cloud/open/{cloud}">📂 open</a> · <a href="p2p://cloud/versions/{cloud}">🕘 old versions'
+                       f'</a> · <a href="p2p://cloud/bin/{cloud}">🗑 deleted files</a> · <a href="p2p://cloud/stop/{cloud}">stop '
+                       "syncing on this device</a></p></div>")
+    parts.append('<p class="muted"><b>Safety net:</b> a file replaced by a newer version from another device is kept as an '
+                 "old version for 30 days; deleted files stay in the sync bin for 30 days. If a file is changed on two "
+                 "devices at once, both versions are kept.</p>")
+    parts.append(_technical(_kv_table((("How", "each file's SHA-256; only changed files are sent, streamed and checked"),
+                                       ("Limit", f"{FOLDER_MAX_FILES} files per folder, {format_bytes(FOLDER_FILE_MAX)} per file"),
+                                       ("Who", "only your linked devices (each signed by the other when you linked them)"))), ctx))
+    return "".join(parts)
+
+
+def _drops_body(ctx: dict[str, Any]) -> str:
+    """🔗 Drop links: files for people without ZeroNode (and what they sent back)."""
+    settings = ctx.get("settings")
+    drops = sorted((d for d in (settings.get("drops") if settings is not None else []) if isinstance(d, dict)),
+                   key=lambda d: -float(d.get("created", 0)))
+    parts = [_link_list((("🔗 Send a file to someone without ZeroNode…", "p2p://drop/new"),
+                         ("📥 Ask someone for a file…", "p2p://drop/ask"))),
+             '<p class="muted">They open the link in Tor Browser. Each link has an onion address of its own — it doesn\'t '
+             "reveal your ZeroNode address — and is served by this computer through Tor, so ZeroNode has to be running. "
+             "Nothing is uploaded anywhere.</p>"]
+    live = [d for d in drops if drop_is_open(d)]
+    ended = [d for d in drops if not drop_is_open(d)][:10]
+
+    def row(d: dict[str, Any]) -> str:
+        what = html_escape(d.get("name") or "files sent to you")
+        limit = int(d.get("max", -1))
+        downloads = "" if not d.get("path") else (f"{int(d.get('count', 0))}/{limit} download(s)" if limit >= 0
+                                                    else f"{int(d.get('count', 0))} download(s)")
+        info = " · ".join(x for x in (downloads, "send back allowed" if d.get("back") else "", "password" if d.get("pw") else "",
+                                      (f"expires {when_label(float(d.get('expires', 0)))}" if drop_is_open(d)
+                                       else html_escape(str(d.get("stopped") or "expired")))) if x)
+        link = f"http://{d['onion']}.onion/drop/{d['token']}" if d.get("onion") and drop_is_open(d) else ""
+        back = "".join(f'<br>📥 came back: <b>{html_escape(r.get("name", ""))}</b> <span class="muted">· '
+                       f'{html_escape(_ago(float(r.get("at", 0))))}</span>' for r in d.get("returned") or [])
+        actions = (f' · <a href="p2p://drop/copy/{d["token"]}">📋 copy link</a> · <a href="p2p://drop/stop/{d["token"]}">'
+                   "stop</a>") if drop_is_open(d) else ""
+        return (f'<div class="card"><b>{"🔗" if d.get("path") else "📥"} {what}</b> <span class="muted">· {info}</span>'
+                + (f'<br><span class="mono">{html_escape(link)}</span>' if link else
+                   ('<br><span class="muted">waiting for Tor…</span>' if drop_is_open(d) else "")) + actions + back + "</div>")
+    parts.append("<h3>Active</h3>" + ("".join(row(d) for d in live) or '<p class="muted">No drop links right now.</p>'))
+    if ended:
+        parts.append("<h3>Ended</h3>" + "".join(row(d) for d in ended))
+    if any(d.get("returned") for d in drops):
+        parts.append('<p><a href="p2p://downloads/open">📂 Open the downloads folder</a> <span class="muted">(files sent '
+                     "back are in “From drop links”)</span></p>")
+    return "".join(parts)
+
+
 def _content_index_body(ctx: dict[str, Any]) -> str:
     shared = ctx["shared"]
+    group_shared = ctx.get("group_shared") or []
     completed = [r for r in ctx["transfers"] if r.direction == "download" and r.state == "complete"]
     parts = [
         _share_queue_block(ctx),
-        "<h3>Your shared files</h3>",
-        '<p>Click <span class="v">📤 Share a file</span> in the toolbar to add a file. Anyone you are '
-        "connected to can then download it — just send them the full content id below "
-        "(click <b>copy</b>).</p>",
+        "<h3>I'm sharing</h3>",
+        '<p class="muted">Hidden details (location, camera, author names) are removed before a file is shared. '
+        "Send someone the link (copy) — or share into a group so only its members can get it.</p>",
     ]
-    if shared:
+    if shared or group_shared:
         stats = ctx.get("seed_stats") or {}
 
         def _seeded(item: Any) -> str:
@@ -13273,23 +13696,58 @@ def _content_index_body(ctx: dict[str, Any]) -> str:
             chips = "".join(f'<span class="tag">#{html_escape(t)}</span>' for t in tags.get(cid, []))
             return f'{chips} <a href="p2p://tag/{cid}" title="your own labels — search finds them">🏷</a>'
 
+        def _now(item: Any) -> str:
+            _up, now = stats.get(item.content_id, (0, 0))
+            return (f'<b style="color:{COLOR_SUCCESS}">⬆ {now} downloading</b>' if now else '<span class="muted">idle</span>')
+
+        def _sent(item: Any) -> str:
+            up, _now_count = stats.get(item.content_id, (0, 0))
+            ratio = f" · {up / item.size:.1f}×" if item.size and up else ""
+            return (html_escape(format_bytes(up)) + ratio) if up else '<span class="muted">—</span>'
+
+        everyone = [(item, "🌍 Everyone", f'<a href="p2p://unshare/{item.content_id}">stop sharing</a>', "")
+                    for item in shared]
+        in_groups = [(item, f"🔒 {html_escape(name)}", f'<a href="{page_address("group:" + gid + ":files")}">manage</a>', gid)
+                     for gid, name, item in group_shared]
+        def _kind(name: str) -> str:
+            low = name.lower()
+            if is_image_name(low):
+                return "photo"
+            if low.endswith((".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v")):
+                return "video"
+            if low.endswith((".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac")):
+                return "audio"
+            if low.endswith((".pdf", ".doc", ".docx", ".odt", ".txt", ".md", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".epub")):
+                return "doc"
+            return "other"
+
         rows = "".join(
-            f'<tr><td class="v">{html_escape(item.name)} {_tags(item.content_id)}</td>'
-            f"<td>{html_escape(format_bytes(item.size))}</td>"
-            f"<td>{_seeded(item)}</td>"
-            f'<td><span class="mono">{html_escape(item.content_id)}</span></td>'
-            f'<td nowrap><a href="p2p://copy/{item.content_id}">copy</a> · '
-            f'<a href="p2p://unshare/{item.content_id}">stop sharing</a></td></tr>'
-            for item in shared
+            f'<tr data-cid="{item.content_id}" data-scope="{"group" if gid else "everyone"}" data-gid="{gid}" '
+            f'data-kind="{_kind(item.name)}" data-name="{html_escape(item.name.lower())}">'
+            f'<td class="web-only"><input type="checkbox" class="pick" aria-label="Select {html_escape(item.name)}"></td>'
+            f'<td class="v"><a href="#zn-file:{item.content_id}">{html_escape(item.name)}</a> {_tags(item.content_id)}</td>'
+            f"<td nowrap>{who}</td>"
+            f"<td nowrap>{html_escape(format_bytes(item.size))}</td>"
+            f"<td nowrap>{_now(item)}</td>"
+            f"<td nowrap>{_sent(item)}</td>"
+            f'<td class="tech"><span class="mono">{html_escape(item.content_id)}</span></td>'
+            f'<td nowrap><a href="p2p://copy/{item.content_id}">copy link</a> · {manage}</td></tr>'
+            for item, who, manage, gid in everyone + in_groups
         )
+        chips = " ".join(f'<a href="#zn-filter:{key}" class="chip{" on" if key == "all" else ""}">{label}</a>' for key, label in (
+            ("all", "All"), ("everyone", "🌍 Everyone can get"), ("group", "🔒 In groups"), ("photo", "Photos"),
+            ("video", "Videos"), ("audio", "Music"), ("doc", "Documents")))
         parts.append(
-            "<table><tr><th>File</th><th>Size</th><th>Uploaded</th><th>Content id</th><th></th></tr>"
+            f'<p class="web-only chips"><input id="filefind" placeholder="Filter by name or tag" aria-label="Filter files"> '
+            f"{chips}</p>"
+            '<table class="files"><tr><th class="web-only"><span class="sr">Select</span></th><th>File</th><th>Who can get it</th>'
+            '<th>Size</th><th>Right now</th><th>Sent out</th><th class="tech">Content id</th><th></th></tr>'
             f"{rows}</table>"
         )
     else:
         parts.append('<p class="empty">You are not sharing anything yet.</p>')
 
-    parts.append("<h3>Files you downloaded</h3>")
+    parts.append("<h3>Downloaded</h3>")
     if completed:
         rows = "".join(
             f'<tr><td class="v">{html_escape(record.name)}</td>'
@@ -13307,7 +13765,7 @@ def _content_index_body(ctx: dict[str, Any]) -> str:
         parts.append('<p class="empty">No completed downloads yet.</p>')
 
     swarm = ctx.get("swarm_content") or []
-    parts.append("<h3>Known across the swarm</h3>")
+    parts.append("<h3>Available from people you're connected to</h3>")
     parts.append(
         "<p>Content ids that connected peers have advertised. Click <b>fetch</b> to pull one "
         "from whoever holds it — no peer id needed. "
@@ -13370,7 +13828,7 @@ _HELP_PAGE = (
     "<li>🔔 Follow a site (link under its pages) to be told about new versions. Blog posts have 💬 comments.</li>"
     "<li>Sites that are apps (they need JavaScript) open with ▶ Open it in your browser — served only to your computer, "
     "the page can't contact the internet.</li>"
-    "<li>🏷 Stickers in the input bar; ✍ typing and ✓✓ read receipts are opt-in (Settings → Privacy &amp; Tor).</li>"
+    "<li>🏷 Stickers in the input bar; ✍ typing and ✓✓ read receipts are opt-in (Settings → Privacy &amp; safety).</li>"
     "<li>🩺 Connection doctor and 📊 Data usage under Settings.</li>"
     "<li>🔎 ZeroNode search: make a site or group searchable (its page); find them with the 🔎 search bar (top right, Ctrl+K) — "
     "the directory lives on your computer, so your searches are never sent anywhere.</li>"
@@ -13461,11 +13919,483 @@ _STATIC_PAGES: dict[str, tuple[str, str]] = {
         "<p>Files do not live on a server. They are downloaded straight from the peers that share them, "
         "and every chunk is verified with BLAKE3 before it is saved.</p>",
     ),
-    "settings": (
-        "SETTINGS",
-        "<p>Your node identity, networking, privacy and updates. Pick a topic on the left.</p>",
-    ),
 }
+
+SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("settings_identity", "Your contact link and QR code, your linked devices, identities, full backups and the backup "
+                          "your friends keep for you."),
+    ("settings_privacy", "Invisible and stealth mode, offline delivery, typing and read receipts, password, lock and "
+                         "emergency wipe."),
+    ("settings_notifications", "Pop-ups, sounds, quiet hours and event reminders."),
+    ("settings_files", "Downloads folder, download and upload limits, pausing transfers, seeding."),
+    ("settings_appearance", "Ready-made looks, accent colour, font, chat bubbles, spacing, the sidebar's order, theme, "
+                            "text size, language, the window."),
+    ("settings_web", "Use ZeroNode from a browser on this computer or in your home network."),
+    ("settings_network", "Tor, bridges for networks that block Tor, saved peers, how ZeroNode finds others."),
+    ("settings_updates", "Your version, new versions and installing them."),
+    ("settings_doctor", "Checks your connection step by step and tells you what to do."),
+    ("settings_usage", "How much data ZeroNode used — per day, per feature and per person."),
+)
+
+
+HOME_PAGE_NOTE = ' <span class="muted">(home page)</span>'
+
+
+def _site_pages_body(slug: str, ctx: dict[str, Any]) -> tuple[str, str]:
+    """✏ The website editor in the new interface: the site's pages, each one edited in a writing form."""
+    site = next((s for s in ctx.get("sites") or [] if s.get("slug") == slug), None)
+    store = ctx.get("pagesites")
+    if site is None or store is None or not site.get("pagesite"):
+        return "Website", _html_page("Website", '<p class="empty">This website wasn\'t made with the editor.</p>')
+    meta = store.meta(str(site["pagesite"]))
+    rows = "".join(
+        f'<tr><td><b>{html_escape(p["title"])}</b>{HOME_PAGE_NOTE if p["id"] == "index" else ""}</td>'
+        f'<td class="mono">[{html_escape(p["title"])}]({html_escape(p["id"])}.html)</td>'
+        f'<td nowrap><a href="p2p://psite/edit/{slug}/{p["id"]}">✏ edit</a>'
+        + ("" if p["id"] == "index" else f' · <a href="p2p://psite/delete/{slug}/{p["id"]}">🗑 delete</a>') + "</td></tr>"
+        for p in meta["pages"])
+    themes = " · ".join(f"<b>{html_escape(label)}</b>" if key == meta.get("theme") else
+                        f'<a href="p2p://psite/theme/{slug}/{key}">{html_escape(label)}</a>'
+                        for key, (label, _css) in PAGE_THEMES.items())
+    title = f"✏ {meta.get('title', site.get('name', 'Website'))} — pages"
+    body = (f'<p>Write your pages here — every save is published at once. <a href="{page_address("site:" + slug)}">'
+            "Website settings →</a></p>"
+            + _link_list((("＋ New page", f"p2p://psite/new/{slug}"), ("🖼 Add an image", f"p2p://psite/image/{slug}")))
+            + '<table><tr><th>Page</th><th>Link to it (paste into another page)</th><th></th></tr>' + rows + "</table>"
+            + f"<h3>Look</h3><p>{themes}</p>"
+            + '<p class="muted">Formatting: # heading · **bold** · *italic* · - list · > quote · [text](page.html)</p>')
+    return title, _html_page(title, body)
+
+
+def _thumb_grid(attachments: list[dict[str, Any]], ctx: dict[str, Any]) -> str:
+    thumbs = ctx.get("thumbs", set())
+    cells = "".join(f'<span class="thumb"><!--zn-img:{a["content_id"]}--></span>' for a in attachments
+                    if a.get("image") and a["content_id"] in thumbs)
+    return f'<div class="thumbs">{cells}</div>' if cells else '<p class="muted">Nothing shared yet.</p>'
+
+
+def _chat_info_body(chat: str, ctx: dict[str, Any]) -> tuple[str, str]:
+    """ⓘ Details of a chat (the new interface's side panel): who, what's shared, settings, actions, technical."""
+    kind, _, ident = chat.partition(":")
+    settings, friends = ctx.get("settings"), ctx.get("friends")
+    muted = settings is not None and chat in settings.get("muted_chats")
+    key = chat.replace(":", "/", 1)
+    name, messages = chat_messages_for(chat, ctx)
+    if not name:
+        return "Details", _html_page("Details", '<p class="empty">Nothing to show.</p>')
+    media = [m["attach"] for m in reversed(messages) if m.get("attach") and not m.get("deleted")][:9]
+    pinned = [m for m in messages if m.get("pinned") and not m.get("deleted")]
+    on_sidebar = settings is not None and chat in settings.get("pinned_chats")
+    common = ([(("📌 Unpin from the sidebar" if on_sidebar else "📌 Pin to the sidebar"),
+                f"p2p://chat/{'unpin' if on_sidebar else 'pin'}/{key}")] if kind == "friend" else []) + [
+              (("🔔 Unmute" if muted else "🔕 Mute"), f"p2p://chat/{'unmute' if muted else 'mute'}/{key}"),
+              ("🖼 All media", page_address("media:" + chat)), ("💾 Export", f"p2p://chat/export/{key}")]
+    parts: list[str] = []
+    if kind == "friend":
+        online = ident in ctx.get("online", set())
+        verified = friends.verified(ident) if friends is not None and hasattr(friends, "verified") else False
+        ttl = friends.ttl(ident)
+        parts.append(f'<p><span class="avatar big">{html_escape(name[:1].upper())}</span> <b style="font-size:1.15em">'
+                     f"{html_escape(name)}</b><br>"
+                     + (f'<span style="color:{COLOR_SUCCESS}">● online</span>' if online else
+                        '<span class="muted">○ offline — messages wait until they connect</span>')
+                     + (f' · <span style="color:{COLOR_SUCCESS}">✔ verified</span>' if verified else
+                        f' · <a href="{page_address("verify:" + ident)}">🔐 verify</a>') + "</p>")
+        parts.append(_link_list(tuple(common) + (("🤝 Introduce", page_address("introduce:" + ident)),
+                                                 ("✏ Rename", f"p2p://friend/rename/{ident}"))))
+        parts.append("<h3>Disappearing messages</h3><p>" + " · ".join(
+            f"<b>{DM_TTL_LABELS[t]}</b>" if t == ttl else f'<a href="p2p://friend/ttl/{ident}/{t}">{DM_TTL_LABELS[t]}</a>'
+            for t in DM_TTL_CHOICES) + "</p>")
+        folders = [(fid, f) for fid, f in (ctx.get("folders") or []) if f.get("friend") == ident]
+        parts.append("<h3>Shared folders</h3>" + "".join(
+            f'<p>📁 <b>{html_escape(f["name"])}</b> <span class="muted">· '
+            + ("wants to share it with you" if f["state"] == "incoming" else "waiting for them" if f["state"] == "invited"
+               else f'{len(f.get("index", {}))} file(s)') + "</span></p>" for _fid, f in folders)
+            + f'<p><a href="p2p://folder/new/{ident}">＋ Share a folder with {html_escape(name)}</a></p>')
+        ed, x = friends.keys(ident) if friends is not None else ("", "")
+        tech = _kv_table((("Node id", html_escape(ident)), ("Signing key", html_escape(ed or "not seen yet")),
+                          ("Encryption key", html_escape(x or "not seen yet")),
+                          ("Safety code", html_escape(safety_code(str(ctx.get("node_id", "")), ident)))))
+        danger = _link_list((("👤 Peer details", page_address("peer:" + ident)), ("🗑 Remove friend", f"p2p://friend/remove/{ident}")))
+    else:
+        groups = ctx.get("groups")
+        group = groups.get(ident) if groups is not None else None
+        if group is None:
+            return "Details", _html_page("Details", '<p class="empty">Nothing to show.</p>')
+        state = group_chat_state(group, groups)
+        me = str(ctx.get("node_id", ""))
+        staff = any(state["book"].can(me, p) for p in STAFF_PERMS)   # opens the admin panel
+        timer = state["book"].can(me, "timer")
+        online = set(str(n) for n in (ctx.get("group_online") or {}).get(ident, []))
+        members = list(groups.members(ident)) if hasattr(groups, "members") else []
+
+        def who(node: str) -> str:
+            label = "You" if node == me else (friends.label(node) if friends is not None and friends.get(node) else node[:8] + "…")
+            custom = state["roles"].get(state["assigned"].get(node, ""), {}).get("name", "")
+            role = "owner" if node == group.owner else "admin" if node in group.admins else custom
+            dot = f'<span style="color:{COLOR_SUCCESS}">●</span>' if node in online or node == me else '<span class="muted">○</span>'
+            return f"<p>{dot} {html_escape(label)}" + (f' <span class="muted">· {role}</span>' if role else "") + "</p>"
+        ordered = sorted(set(members) | online | {me}, key=lambda n: (n != group.owner, n not in group.admins,
+                                                                      n not in online and n != me))
+        parts.append(f'<p><span class="avatar big sq">{html_escape(group.name[:1].upper())}</span> <b style="font-size:1.15em">'
+                     f"{html_escape(group.name)}</b><br><span class=\"muted\">{len(ordered)} members · {len(online) + 1} "
+                     "online · encrypted for members only</span></p>")
+        parts.append(_link_list(tuple(common) + (("📝 Notes", page_address(f"group:{ident}:notes")),
+                                                 ("✅ Tasks", page_address(f"group:{ident}:tasks")),
+                                                 ("📌 Forum", page_address(f"group:{ident}:forum")),
+                                                 ("🧲 Files", page_address(f"group:{ident}:files")),
+                                                 ("🔗 Invite people", f"p2p://group/{ident}/sharelink"))
+                                + ((("🛡 Admin panel", page_address(f"group:{ident}:admin")),) if staff else ())))
+        parts.append("<h3>Members</h3>" + "".join(who(n) for n in ordered[:40]))
+        parts.append("<h3>Disappearing messages</h3><p>" + " · ".join(
+            f"<b>{DM_TTL_LABELS[t]}</b>" if t == state["ttl"] else
+            (f'<a href="p2p://gchat/{ident}/ttl/x/{t}">{DM_TTL_LABELS[t]}</a>' if timer else DM_TTL_LABELS[t])
+            for t in GROUP_TTL_CHOICES) + "</p>")
+        parts.append("<h3>Who can write</h3><p>" + " · ".join(
+            f"<b>{label}</b>" if value == state["mode"] else
+            (f'<a href="p2p://gchat/{ident}/mode/x/{value}">{label}</a>' if timer else label)
+            for value, label in GROUP_CHAT_MODE_LABELS) + "</p>")
+        tech = _kv_table((("Group id", html_escape(ident)), ("Key version", str(group.secret_epoch)),
+                          ("Rule", html_escape(group.policy)), ("Members proven now", str(len(online))),
+                          ("Messages kept", str(len(messages)))))
+        danger = _link_list((("🔄 Sync now", f"p2p://group/{ident}/refresh_posts"), ("🚪 Leave group", f"p2p://group/{ident}/leave")))
+    if pinned:
+        unpin = "p2p://dm/" + ident if kind == "friend" else "p2p://gchat/" + ident
+        parts.append("<h3>Pinned</h3>" + "".join(
+            f'<p class="muted">{emojify_html(html_escape((m.get("text") or (m.get("attach") or {}).get("name") or "")[:120]))}'
+            f' — <a href="{unpin}/unpin/{m["id"]}">unpin</a></p>' for m in pinned))
+    parts.append(f'<h3>Photos and files</h3>{_thumb_grid(media, ctx)}'
+                 + "".join(f'<p class="muted">📎 {html_escape(a["name"])} · {html_escape(format_bytes(a["size"]))}</p>'
+                           for a in media if not a.get("image"))[:2000])
+    parts.append(danger + _technical(tech, ctx))
+    return f"ⓘ {name}", _html_page(f"ⓘ {name}", "".join(parts))
+
+
+def media_kind(name: str) -> str:
+    """"video", "audio" or "" — what the built-in player can play (by the file's type)."""
+    mime = MEDIA_MIME.get(Path(str(name)).suffix.lower(), "")
+    return mime.split("/")[0] if mime else ""
+
+
+def _local_media(ctx: dict[str, Any]) -> dict[str, tuple[str, int, str]]:
+    """Playable files on this computer: content id -> (name, size, path) — shared by you or downloaded."""
+    out: dict[str, tuple[str, int, str]] = {}
+    for item in ctx.get("shared") or []:
+        if getattr(item, "path", None) and media_kind(item.name):
+            out[item.content_id] = (item.name, int(item.size), str(item.path))
+    for _gid, _gname, item in ctx.get("group_shared") or []:
+        if getattr(item, "path", None) and media_kind(item.name):
+            out.setdefault(item.content_id, (item.name, int(item.size), str(item.path)))
+    for record in ctx.get("transfers") or []:
+        if getattr(record, "path", None) and record.state == "complete" and media_kind(record.name):
+            out.setdefault(record.content_id, (record.name, int(record.size), str(record.path)))
+    return out
+
+
+def _player_body(cid: str, ctx: dict[str, Any]) -> tuple[str, str]:
+    """▶ The built-in player (new interface): video or music from this computer, with the system's own codecs."""
+    library = _local_media(ctx)
+    entry = library.get(cid)
+    lookup = ctx.get("content_path")
+    if entry is None and lookup is not None:  # e.g. a video sent in a private chat
+        found = lookup(cid)
+        if found and Path(found).is_file() and media_kind(Path(found).name):
+            entry = (Path(found).name, Path(found).stat().st_size, str(found))
+    if entry is None:
+        return "Player", _html_page("Player", '<p class="empty">This file isn\'t on this computer (yet) — download it '
+                                              "first, then press ▶ play.</p>")
+    name, size, _path = entry
+    kind = media_kind(name)
+    if ctx.get("modern"):
+        player = f"<!--zn-player:{kind}:{cid}-->"
+        note = ('<p class="muted">Plays MP4 (H.264), WebM, MP3, FLAC, Ogg, Opus, WAV and AAC with the codecs already on '
+                "your system — nothing is downloaded for it. If it doesn't start, open it in your own player.</p>")
+    else:
+        player, note = "", '<p class="muted">The classic window can\'t play media — open it in your own player.</p>'
+    others = [(c, n) for c, (n, _s, _p) in sorted(library.items(), key=lambda kv: kv[1][0].lower()) if c != cid][:20]
+    up_next = ("<h3>Your videos and music</h3><ul>" + "".join(
+        f'<li>{"🎬" if media_kind(n) == "video" else "🎵"} <a href="{page_address("play:" + c)}">{html_escape(n)}</a></li>'
+        for c, n in others) + "</ul>") if others else ""
+    body = (f'<p><b style="font-size:1.1em">{"🎬" if kind == "video" else "🎵"} {html_escape(name)}</b> '
+            f'<span class="muted">· {html_escape(format_bytes(size))}</span></p>' + player + note
+            + _link_list((("↗ Open in my player", f"p2p://open/{cid}"), ("📂 Show in folder", f"p2p://reveal/{cid}"),
+                          ("🔗 Drop link for someone without ZeroNode", f"p2p://drop/file/{cid}"),
+                          ("ⓘ Details", page_address("fileinfo:" + cid))))
+            + up_next)
+    return f"▶ {name}", _html_page(f"▶ {name}", body)
+
+
+def _file_info_body(cid: str, ctx: dict[str, Any]) -> tuple[str, str]:
+    """A file's details (the new interface's side panel on Files)."""
+    stats = ctx.get("seed_stats") or {}
+    item = next((i for i in ctx.get("shared") or [] if i.content_id == cid), None)
+    where, scope = ("🌍 Everyone", "") if item is not None else ("", "")
+    if item is None:
+        for gid, gname, gitem in ctx.get("group_shared") or []:
+            if gitem.content_id == cid:
+                item, where, scope = gitem, f"🔒 {html_escape(gname)}", gid
+                break
+    record = next((r for r in ctx.get("transfers") or [] if r.content_id == cid), None)
+    if item is None and record is None:
+        return "File", _html_page("File", '<p class="empty">This file isn\'t shared or downloaded here (anymore).</p>')
+    name = item.name if item is not None else record.name
+    size = item.size if item is not None else record.size
+    up, now = stats.get(cid, (0, 0))
+    rows = [("Who can get it", where or "only you (downloaded)"),
+            ("Right now", f'<b style="color:{COLOR_SUCCESS}">⬆ sending to {now}</b>' if now else "idle"),
+            ("Sent out", html_escape(format_bytes(up)) + (f" · {up / size:.1f}× its size" if size and up else ""))]
+    if record is not None and record.direction == "download":
+        rows.append(("Downloaded", f"{int(record.progress * 100)}% · {html_escape(record.state)}"))
+    actions = [("📋 Copy link", f"p2p://copy/{cid}")]
+    path = getattr(item, "path", None) or (record.path if record is not None else None)
+    if path and media_kind(name) and ctx.get("modern"):
+        actions.insert(0, ("▶ Play", page_address("play:" + cid)))
+    if path:
+        actions.append(("🔗 Drop link for someone without ZeroNode…", f"p2p://drop/file/{cid}"))
+    if path:
+        actions.append(("📂 Show in folder", f"p2p://reveal/{cid}"))
+    if item is not None and not scope:
+        actions.append(("⏹ Stop sharing", f"p2p://unshare/{cid}"))
+    elif scope:
+        actions.append(("⏹ Stop sharing in the group", f"p2p://group/{scope}/unshare/{cid}"))
+    tech = _kv_table((("Content id", f'<span class="mono">{html_escape(cid)}</span>'),
+                      ("Size", f"{size:,} bytes"), ("On disk", html_escape(str(path or "—"))),
+                      ("Chunks", str(getattr(item, "chunk_count", "") or (record.chunk_count if record else "—")))))
+    body = (f'<p><b style="font-size:1.15em">{html_escape(name)}</b><br><span class="muted">{html_escape(format_bytes(size))}</span></p>'
+            + _kv_table(tuple(rows)) + _link_list(tuple(actions)) + _technical(tech, ctx))
+    return f"ⓘ {name}", _html_page(f"ⓘ {name}", body)
+
+
+def _role_label(state: dict[str, Any], group: Any, node: str) -> str:
+    if node == group.owner:
+        return "owner"
+    if node in group.admins:
+        return "admin"
+    role = state["roles"].get(state["assigned"].get(node, ""))
+    return html_escape(role["name"]) if role else "member"
+
+
+def _role_dot(color: str) -> str:
+    return f'<span class="role-dot" style="background:{html_escape(color)}" aria-hidden="true"></span>'
+
+
+def _group_role_body(group: "GroupRecord", ctx: dict[str, Any], rid: str) -> str:
+    """One role (or "everyone"): its rights, grouped like the design (Talking · Organising · Moderating), and who has it."""
+    gid = group.group_id
+    me = str(ctx.get("node_id", ""))
+    groups, friends = ctx.get("groups"), ctx.get("friends")
+    state = group_chat_state(group, groups)
+    book: GroupRoleBook = state["book"]
+    is_everyone = rid == EVERYONE_ROLE
+    role = None if is_everyone else state["roles"].get(rid)
+    if not is_everyone and role is None:
+        return '<p class="empty">This role was removed.</p>'
+    perms = set(state["everyone"]) if is_everyone else set(role["perms"])
+    staff = me in state["moderators"]
+    above = staff or is_everyone or role["rank"] < book.rank(me)
+    may_edit = book.can(me, "roles") and above
+    mine = book.perms(me)
+
+    def label(node: str) -> str:
+        return html_escape("You" if node == me else friends.label(node) if friends is not None and friends.get(node)
+                           else node[:12] + "…")
+
+    head = (f'<p>{_role_dot(ROLE_COLORS[-1][0] if is_everyone else role["color"])}<b style="font-size:1.15em">'
+            f'{"everyone" if is_everyone else html_escape(role["name"])}</b> <span class="muted">· '
+            + ("every member of the group gets these rights" if is_everyone else
+               f'{sum(1 for r in state["assigned"].values() if r == rid)} member(s) — on top of what everyone may do')
+            + "</span></p>")
+    if may_edit and not is_everyone:
+        head += _link_list((("✏ Name and colour", f"p2p://group/{gid}/role/edit/{rid}"),
+                            ("🗑 Remove the role", f"p2p://group/{gid}/role/delete/{rid}")))
+    parts = [head]
+    for title in ("Talking", "Organising", "Moderating"):
+        rows = []
+        for key, group_title, text, hint in ROLE_PERMS:
+            if group_title != title:
+                continue
+            on = key in perms
+            inherited = not is_everyone and not on and key in state["everyone"]
+            state_html = (f'<b style="color:{COLOR_SUCCESS}">✔ yes</b>' if on else
+                          '<span class="muted">✔ yes, from everyone</span>' if inherited else '<span class="muted">no</span>')
+            if may_edit and (staff or key in mine):
+                state_html += f' &nbsp;<a href="p2p://group/{gid}/role/perm/{rid}/{key}/{"off" if on else "on"}">' \
+                              f'{"turn off" if on else "turn on"}</a>'
+            rows.append((html_escape(text) + (f'<br><span class="muted">{html_escape(hint)}</span>' if hint else ""), state_html))
+        parts.append(f"<h3>{title}</h3>" + _kv_table(tuple(rows)))
+    if not is_everyone:
+        holders = [n for n, r in state["assigned"].items() if r == rid]
+        parts.append("<h3>Members with this role</h3>" + ("".join(
+            f"<p>{label(n)}" + (f' · <a href="p2p://group/{gid}/role/unassign/{n}">take the role away</a>' if may_edit else "")
+            + "</p>" for n in holders) or '<p class="muted">Nobody has it yet.</p>')
+            + (_link_list((("＋ Give this role to someone", f"p2p://group/{gid}/role/give/{rid}"),)) if may_edit else ""))
+    parts.append('<p class="muted">Changes are signed by you and checked by every member\'s ZeroNode. The owner and '
+                 "admins can always do everything. Older ZeroNode versions don't know roles yet: they show each change as "
+                 "a short line in the chat.</p>"
+                 f'<p><a href="{page_address(f"group:{gid}:admin")}">← back to the admin panel</a></p>')
+    return "".join(parts)
+
+
+def _group_admin_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
+    """🛡 The admin panel: what the owner, admins and members with a moderating role do, in one place — each sees only
+    what they may do."""
+    gid = group.group_id
+    me = str(ctx.get("node_id", ""))
+    groups, friends, settings = ctx.get("groups"), ctx.get("friends"), ctx.get("settings")
+    state = group_chat_state(group, groups)
+    book: GroupRoleBook = state["book"]
+    staff = me in state["moderators"]
+    if not any(book.can(me, p) for p in STAFF_PERMS):
+        return '<p class="empty">Only the group\'s owner, admins and members with a moderating role see the admin panel.</p>'
+    owner = me == group.owner
+    online = set(str(n) for n in (ctx.get("group_online") or {}).get(gid, []))
+    members = list(groups.members(gid)) if groups is not None and hasattr(groups, "members") else []
+    everyone = [n for n in dict.fromkeys(members + list(group.admins) + list(online)) if n and n != me]
+    requests = ((settings.get("group_requests") if settings is not None else {}) or {}).get(gid) or []
+    tickets = (settings.get("invite_tickets") if settings is not None else {}) or {}
+    manage_roles = book.can(me, "roles")
+
+    def label(node: str) -> str:
+        return html_escape(friends.label(node) if friends is not None and friends.get(node) else node[:12] + "…")
+
+    sections = [("members", "Members"), ("roles", "Roles and rights"), ("channels", "Channels")]
+    if staff:
+        sections += [("requests", "Join requests" + (f" ({len(requests)})" if requests else "")), ("invites", "Invites"),
+                     ("bans", "Bans"), ("settings", "Group settings"), ("ownership", "Key & ownership")]
+    elif book.can(me, "ban"):
+        sections.append(("bans", "Bans"))
+    nav = " · ".join(f'<a href="#{anchor}">{title}</a>' for anchor, title in sections)
+    my_role = "Owner" if owner else "Admin" if staff else (state["roles"].get(state["assigned"].get(me, ""), {}).get("name")
+                                                           or "member")
+    parts = [f'<p class="muted">You see what you may do. Every change is signed by you and checked by each member\'s '
+             f"ZeroNode.</p><p>{nav}</p>",
+             f'<div class="cols"><div class="card"><h3>Members</h3><p><b style="font-size:1.4em">{len(everyone) + 1}</b>'
+             f'<br><span class="muted">{len(online) + 1} online now</span></p></div>'
+             f'<div class="card"><h3>Your role</h3><p><b>{html_escape(my_role)}</b><br><span class="muted">'
+             f'{len(group.admins)} admin(s) · {len(state["roles"])} role(s) · {len(group.banned)} banned</span></p></div>'
+             + (f'<div class="card"><h3>Join requests</h3><p><b style="font-size:1.4em">{len(requests)}</b><br>'
+                '<span class="muted">waiting for you</span></p></div>' if staff else "") + "</div>"]
+    rows = []
+    for node in everyone:
+        if node in group.banned:
+            continue
+        actions = []
+        if staff and node != group.owner:
+            actions.append(f'<a href="p2p://group/{gid}/gov/{"demote" if node in group.admins else "promote"}/{node}">'
+                           f'{"demote to member" if node in group.admins else "make admin"}</a>')
+        if manage_roles and node not in state["moderators"] and (
+                staff or book.rank(node) < book.rank(me)):
+            actions.append(f'<a href="p2p://group/{gid}/role/assign/{node}">role…</a>')
+        if staff and node != group.owner or role_may_govern(group, groups, me, "kick", node):
+            actions.append(f'<a href="p2p://group/{gid}/gov/kick/{node}">remove</a>')
+        if staff and node != group.owner or role_may_govern(group, groups, me, "ban", node):
+            actions.append(f'<a href="p2p://group/{gid}/gov/ban/{node}">ban</a>')
+        if owner and node != group.owner:
+            actions.append(f'<a href="p2p://group/{gid}/handover/{node}">👑 make owner</a>')
+        role = state["roles"].get(state["assigned"].get(node, ""))
+        rows.append(f"<tr><td><b>{label(node)}</b></td><td>" + (_role_dot(role["color"]) if role else "")
+                    + f"{_role_label(state, group, node)}</td><td>"
+                    + (f'<span style="color:{COLOR_SUCCESS}">● online</span>' if node in online else '<span class="muted">○</span>')
+                    + f'</td><td>{" · ".join(actions)}</td></tr>')
+    parts.append('<h3 id="members">Members</h3>' + (
+        "<table><tr><th>Name</th><th>Role</th><th>Now</th><th></th></tr>" + "".join(rows) + "</table>" if rows else
+        '<p class="empty">No other members yet — invite people.</p>')
+        + (f'<p><a href="p2p://group/{gid}/gov/prompt">➕ Make someone admin by their node id…</a></p>' if owner else ""))
+    # roles
+    role_rows = [f'<tr><td>{_role_dot("#FF9DAA")}<b>Owner</b></td><td class="muted">can do everything</td><td></td></tr>',
+                 f'<tr><td>{_role_dot("#F5B84B")}<b>Admins</b></td><td class="muted">{len(group.admins)} · can do everything '
+                 "except what only the owner does</td><td></td></tr>"]
+    counts: dict[str, int] = {}
+    for rid in state["assigned"].values():
+        counts[rid] = counts.get(rid, 0) + 1
+    ranked = list(state["roles"].values())
+    for i, role in enumerate(ranked):
+        mine_above = staff or role["rank"] < book.rank(me)
+        role_page = page_address(f"group:{gid}:role:" + role["id"])
+        links = [f'<a href="{role_page}">{"edit" if manage_roles and mine_above else "view"}</a>']
+        if manage_roles and mine_above and i and (staff or ranked[i - 1]["rank"] < book.rank(me)):
+            links.append(f'<a href="p2p://group/{gid}/role/up/{role["id"]}" aria-label="Move {html_escape(role["name"])} up">↑</a>')
+        role_rows.append(f'<tr><td>{_role_dot(role["color"])}<b>{html_escape(role["name"])}</b></td><td class="muted">'
+                         f'{counts.get(role["id"], 0)} member(s) · {len(role["perms"])} right(s)</td><td>{" · ".join(links)}</td></tr>')
+    role_rows.append(f'<tr><td>{_role_dot("#9AA6B8")}<b>everyone</b></td><td class="muted">every member — '
+                     f'{len(state["everyone"])} right(s)</td><td><a href="{page_address(f"group:{gid}:role:{EVERYONE_ROLE}")}">'
+                     f'{"edit" if manage_roles else "view"}</a></td></tr>')
+    parts.append('<h3 id="roles">Roles and rights</h3><p class="muted">Start simple: everyone is equal until you add roles. '
+                 "Higher roles come first; people with “Manage roles” only change roles below their own.</p>"
+                 "<table>" + "".join(role_rows) + "</table>"
+                 + (_link_list((("＋ New role", f"p2p://group/{gid}/role/new"),)) if manage_roles else ""))
+    # channels
+    chans = state.get("channels", {})
+    may_channels = book.can(me, "channels")
+
+    def writers(c: dict[str, Any]) -> str:
+        if c["who"] == "admins":
+            return " · 📢 owner &amp; admins write"
+        if c["who"] == "roles":
+            return " · 📢 " + html_escape(", ".join(state["roles"][r]["name"] for r in c["roles"] if r in state["roles"])
+                                          or "owner & admins") + " write"
+        return ""
+    parts.append('<h3 id="channels">Channels</h3><table><tr><td><b># general</b></td><td class="muted">the group\'s chat'
+                 "</td><td></td></tr>" + "".join(
+                     f'<tr><td><a href="{page_address(f"group:{gid}:chat:{cid}")}"><b># {html_escape(c["name"])}</b></a></td>'
+                     f'<td class="muted">{html_escape(c["topic"])}{writers(c)}</td><td>'
+                     + (f'<a href="p2p://group/{gid}/channel/edit/{cid}">edit</a> · '
+                        f'<a href="p2p://group/{gid}/channel/delete/{cid}">remove</a>' if may_channels else "")
+                     + "</td></tr>" for cid, c in chans.items())
+                 + "</table>" + (_link_list((("＋ New channel", f"p2p://group/{gid}/channel/new"),)) if may_channels else "")
+                 + '<p class="muted">Everyone in the group can read every channel — they all hold the group\'s key. '
+                   "For a private room, make a separate group.</p>")
+    if staff:
+        parts.append('<h3 id="requests">Join requests</h3>' + ("".join(
+            f'<p><b>{html_escape(r["name"] or r["node"][:12])}</b>' + (f": “{html_escape(r['note'])}”" if r.get("note") else "")
+            + f' — <a href="p2p://glist/approve/{gid}/{r["node"]}">✔ let in</a> · '
+              f'<a href="p2p://glist/decline/{gid}/{r["node"]}">✕ decline</a></p>' for r in requests)
+            or '<p class="muted">Nobody is waiting.</p>'))
+        live = [(token, t) for token, t in tickets.items() if t.get("group") == gid
+                and (not t.get("expires") or t["expires"] > time.time()) and t.get("uses") != 0]
+        parts.append('<h3 id="invites">Invites</h3><p>The invite link is <b>' + ("on" if group.invite_enabled else "off") + "</b>"
+                     + (f' · <a href="p2p://group/{gid}/gov/invite/{"off" if group.invite_enabled else "on"}">turn it '
+                        f'{"off" if group.invite_enabled else "on"}</a>' if owner else "") + "</p>"
+                     + _link_list((("🔗 Copy the invite link", f"p2p://group/{gid}/sharelink"),)
+                                  + ((("🎟 New limited invite link…", f"p2p://group/{gid}/ticket"),) if owner else ()))
+                     + "".join(f"<p>🎟 made {html_escape(_ago(float(t.get('made', 0))))} · "
+                               + ("no expiry" if not t.get("expires") else
+                                  f"valid until {datetime.fromtimestamp(t['expires']).strftime('%d %b %H:%M')}")
+                               + " · " + ("unlimited" if t.get("uses", -1) < 0 else f"{t['uses']} use(s) left")
+                               + f' · <a href="p2p://group/{gid}/ticketrevoke/{token}">revoke</a></p>' for token, t in live))
+    if staff or book.can(me, "ban"):
+        parts.append('<h3 id="bans">Bans</h3>' + ("".join(
+            f'<p>🚫 {label(node)} · <a href="p2p://group/{gid}/gov/unban/{node}">unban</a></p>' for node in group.banned)
+            or '<p class="muted">Nobody is banned.</p>'))
+    if not staff:
+        return "".join(parts)
+    listing = ((settings.get("group_listing") if settings is not None else {}) or {}).get(gid) or {}
+    parts.append('<h3 id="settings">Group settings</h3>' + _kv_table((
+        ("Download rule", _group_policy_links(group, owner)),
+        ("Who can write", " · ".join(f"<b>{lab}</b>" if value == state["mode"] else
+                                     f'<a href="p2p://gchat/{gid}/mode/x/{value}">{lab}</a>'
+                                     for value, lab in GROUP_CHAT_MODE_LABELS)),
+        ("Disappearing messages", " · ".join(f"<b>{DM_TTL_LABELS[t]}</b>" if t == state["ttl"] else
+                                             f'<a href="p2p://gchat/{gid}/ttl/x/{t}">{DM_TTL_LABELS[t]}</a>'
+                                             for t in GROUP_TTL_CHOICES)),
+        ("ZeroNode search", (("listed · " + f'<a href="p2p://glist/list/{gid}">edit</a> · <a href="p2p://glist/unlist/{gid}">'
+                              "stop listing</a>") if listing.get("listed") else
+                             f'not listed · <a href="p2p://glist/list/{gid}">list it…</a>') if owner else
+         ("listed" if listing.get("listed") else "not listed")))))
+    if owner:
+        parts.append('<h3 id="ownership">Key & ownership</h3>' + _link_list((
+            ("🔑 New group key (old invite links stop working)", f"p2p://group/{gid}/gov/rotate/x"),
+            ("🚪 Hand over and leave…", f"p2p://group/{gid}/leave"))))
+    return "".join(parts)
+
+
+def _settings_hub_body(_ctx: dict[str, Any]) -> str:
+    """⚙ Settings: every section with what's inside it, one click away."""
+    titles = {iid: text for iid, _parent, text in TREE_STRUCTURE}
+    cards = "".join(
+        f'<div class="card"><a href="{page_address(iid)}"><b>{html_escape(tr(titles.get(iid, iid)))}</b></a>'
+        f'<br><span class="muted">{html_escape(text)}</span></div>' for iid, text in SETTINGS_SECTIONS)
+    return "<p>Everything you can set up in ZeroNode. Pick a section:</p>" + cards
 
 
 GROUP_POLICY_DESCRIPTIONS = {
@@ -13761,7 +14691,7 @@ def _group_page_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
     rows: list[str] = []
     mod_state = group_chat_state(group, groups)
     removed_files = mod_state["removed_files"]
-    is_moderator = me in mod_state["moderators"]
+    is_moderator = mod_state["book"].can(me, "delete")
     if removed_files:
         parts.append(f'<p class="muted">{len(removed_files)} file(s) were removed by a moderator and are hidden.</p>')
     if store is not None:
@@ -14168,11 +15098,16 @@ def _attachment_html(attach: dict[str, Any], ctx: dict[str, Any], scope: str) ->
     links = []
     if local and attach.get("image") and cid in ctx.get("thumbs", set()):
         links.append(f'<a href="p2p://sticker/save/{cid}">🏷 save as sticker</a>')
-    if local and is_voice_attachment(attach):
+    if local and ctx.get("modern") and media_kind(attach["name"]):
+        links.append(f'<a href="{page_address("play:" + cid)}">▶ play</a>')   # the built-in player
+        links.append(f'<a href="p2p://reveal/{cid}">show in folder</a>')
+    elif local and is_voice_attachment(attach):
         links.append(f'<a href="p2p://play/{cid}">▶ play</a>')
     elif local:
         links.append(f'<a href="p2p://open/{cid}">open</a>')
         links.append(f'<a href="p2p://reveal/{cid}">show in folder</a>')
+    if local:
+        links.append(f'<a href="p2p://drop/file/{cid}">🔗 drop link</a>')
     elif media == "active":
         links.append('<span class="muted">downloading…</span>')
     else:
@@ -14185,6 +15120,125 @@ def _attachment_html(attach: dict[str, Any], ctx: dict[str, Any], scope: str) ->
 
 
 CHAT_QUICK_REACTIONS = ("👍", "❤️", "😂", "😮")
+
+
+# Link previews in chats. zn:// websites: from the network (checked against the site's signed manifest); contact and
+# group-invite links: from the link itself; https:// web links: off by default — when on (or "Preview through Tor"),
+# fetched through Tor on a circuit of their own, text only, the first 256 KB. Kept in memory only.
+CHAT_LINK_RE = re.compile(r"(?:zn://|https?://|p2p://group/join\?)[^\s<>\"'`]+", re.IGNORECASE)
+LINK_PREVIEWS_PER_MESSAGE = 2
+WEB_PREVIEW_MAX_BYTES = 262144
+WEB_PREVIEW_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"  # like Tor Browser
+
+
+def chat_links(text: str) -> list[str]:
+    """The links in a message (zn://, https://, http://, group invites), without trailing punctuation."""
+    out = []
+    for m in CHAT_LINK_RE.finditer(text or ""):
+        url = m.group(0).rstrip(".,;:!?)]}")
+        if url not in out:
+            out.append(url)
+    return out
+
+
+def linkify_html(escaped: str) -> str:
+    """Make the links in already-escaped message text clickable (a web link click copies it — never opens it here)."""
+    return CHAT_LINK_RE.sub(lambda m: (lambda url, tail: f'<a href="{url}">{url}</a>{tail}')(
+        m.group(0).rstrip(".,;:!?)]}"), m.group(0)[len(m.group(0).rstrip(".,;:!?)]}")):]), escaped)
+
+
+_META_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_ATTR_PAIR_RE = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))""")
+
+
+def parse_preview_html(data: bytes) -> dict[str, str]:
+    """Title, description and site name of a web page — text only (nothing is loaded, nothing runs)."""
+    text = data[:WEB_PREVIEW_MAX_BYTES].decode("utf-8", "replace")
+    meta: dict[str, str] = {}
+    for tag in _META_RE.findall(text):
+        attrs = {k.lower(): (a or b or c or "") for k, _v, a, b, c in _ATTR_PAIR_RE.findall(tag)}
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        if key and "content" in attrs and key not in meta:
+            meta[key] = attrs["content"]
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    para_m = re.search(r"<p[^>]*>(.*?)</p>", text, re.IGNORECASE | re.DOTALL)
+
+    def clean(value: str, limit: int) -> str:
+        value = re.sub(r"<[^>]*>", " ", html_unescape(re.sub(r"<[^>]+>", " ", value or "")))  # tags, also escaped ones
+        return re.sub(r"\s+", " ", clean_chat_text(value)).strip()[:limit]
+
+    return {"title": clean(meta.get("og:title") or (title_m.group(1) if title_m else ""), 140),
+            "desc": clean(meta.get("og:description") or meta.get("description") or (para_m.group(1) if para_m else ""), 280),
+            "site": clean(meta.get("og:site_name", ""), 60)}
+
+
+def link_preview_html(url: str, ctx: dict[str, Any]) -> str:
+    """The card under a message for one link ("" = no card)."""
+    previews = ctx.get("previews") or {}
+    want = ctx.get("want_preview")
+    entry = previews.get(url) or {}
+
+    def card(kind: str, title: str, desc: str = "", extra: str = "", href: str = url) -> str:
+        return (f'<div class="card lp"><span class="lp-kind">{kind}</span><br>'
+                f'<a href="{html_escape(href)}"><b>{html_escape(title)}</b></a>'
+                + (f'<br><span class="muted">{html_escape(desc)}</span>' if desc else "") + extra + "</div>")
+
+    site = parse_site_url(url)
+    if site is not None:
+        host, slug, _path = site
+        name = ""
+        for own in ctx.get("sites") or []:
+            if host == ctx.get("node_id") and own.get("slug") == slug:
+                name = own.get("name", "")
+        for row in ctx.get("remote_sites") or []:
+            if row.get("node_id") == host:
+                name = name or next((x.get("name", "") for x in row.get("sites", []) if x.get("slug") == slug), "")
+                who = row.get("label", "")
+                break
+        else:
+            who = "you" if host == ctx.get("node_id") else ""
+        if not entry and want is not None:
+            want(url)
+        kind = "🌐 ZeroNode website" + (f" · {html_escape(who)}" if who else "")
+        return card(kind, entry.get("title") or name or slug, entry.get("desc", "") if not entry.get("error") else "")
+    if url.lower().startswith("zn://contact/"):
+        contact = parse_contact(url)
+        if contact is None:
+            return ""
+        return card("👤 ZeroNode contact", contact[2] or "Someone's contact link", "Click to add them as a friend.")
+    if url.lower().startswith("p2p://group/join?"):
+        name = clean_display_name(unquote((parse_qs(urlparse(url).query).get("name") or [""])[0])) or "a private group"
+        return card("🔒 Group invite", name, "Click to join — only share invites privately.")
+    low = url.lower()
+    if low.startswith("http://"):
+        return card("🌍 Web link (not encrypted)", urlparse(url).hostname or url[:60],
+                    "No preview. Opening it in a normal browser would show your IP address to the site.")
+    if not low.startswith("https://"):
+        return ""
+    domain = urlparse(url).hostname or ""
+    if entry.get("title") or entry.get("desc"):
+        return card(f"🌍 {html_escape(entry.get('site') or domain)} · preview through Tor", entry.get("title") or domain,
+                    entry.get("desc", ""))
+    if entry.get("busy") or (ctx.get("web_previews") and not entry.get("error")):
+        if want is not None and not entry:
+            want(url)
+        return card(f"🌍 {html_escape(domain)}", domain, "Getting a preview through Tor…")
+    reason = f"No preview ({entry['error']})." if entry.get("error") else "No preview — making one would load the page."
+    return card(f"🌍 {html_escape(domain)}", domain, reason,
+                f' <a href="p2p://preview/{quote(url, safe="")}">🧅 Preview through Tor</a>')
+
+
+def scheduled_block(chat: str, channel: str, ctx: dict[str, Any]) -> tuple[str, int]:
+    """⏱ The messages waiting to be sent into this chat (and channel): (banner HTML, how many)."""
+    settings = ctx.get("settings")
+    items = [i for i in (settings.get("scheduled") if settings is not None else []) or []
+             if i.get("chat") == chat and str(i.get("channel", "")) == channel]
+    html_out = "".join(
+        f'<div class="card sched">⏱ Your message “{emojify_html(html_escape(str(i.get("text", ""))[:160]))}” is scheduled for '
+        f'<b>{html_escape(when_label(float(i.get("at", 0))))}</b> — <a href="p2p://sched/now/{i["id"]}">send now</a> · '
+        f'<a href="p2p://sched/edit/{i["id"]}">edit</a> · <a href="p2p://sched/cancel/{i["id"]}">cancel</a></div>'
+        for i in sorted(items, key=lambda i: float(i.get("at", 0))))
+    return html_out, len(items)
 
 
 def render_chat(messages: list[dict[str, Any]], ctx: dict[str, Any], scope: str, empty: str) -> str:
@@ -14217,9 +15271,9 @@ def render_chat(messages: list[dict[str, Any]], ctx: dict[str, Any], scope: str,
         if msg.get("pinned"):
             status = '<span class="msg-status">📌 pinned</span>' + status
         new_block = author != last_author or ts - last_ts > 300
-        rows.append('<div class="msg">')
+        rows.append('<div class="msg' + (" mine" if msg.get("mine") else "") + (" first" if new_block else "") + '">')
         if new_block:
-            color = COLOR_ACCENT_CYAN if msg.get("mine") else author_color(author)
+            color = msg.get("role_color") or (COLOR_ACCENT_CYAN if msg.get("mine") else author_color(author))
             rows.append(
                 f'<div class="msg-head"><span class="msg-author" style="color:{color}">'
                 f'{html_escape(msg.get("author_label", author[:12]))}</span>'
@@ -14234,7 +15288,8 @@ def render_chat(messages: list[dict[str, Any]], ctx: dict[str, Any], scope: str,
             rows.append('<div class="msg-body"><i class="muted">message deleted</i></div>')
         elif msg.get("text"):
             edited = ' <span class="msg-time">(edited)</span>' if msg.get("edited") else ""
-            rows.append(f'<div class="msg-body">{emojify_html(html_escape(msg["text"]))}{edited}</div>')
+            rows.append(f'<div class="msg-body">{linkify_html(emojify_html(html_escape(msg["text"])))}{edited}</div>')
+            rows.extend(filter(None, (link_preview_html(u, ctx) for u in chat_links(msg["text"])[:LINK_PREVIEWS_PER_MESSAGE])))
         if msg.get("attach") and not msg.get("deleted"):
             rows.append(_attachment_html(msg["attach"], ctx, scope))
         reactions = msg.get("reactions") or {}
@@ -14265,7 +15320,8 @@ def render_chat(messages: list[dict[str, Any]], ctx: dict[str, Any], scope: str,
         if scope.startswith(("friend/", "group/")) and msg.get("id") and not msg.get("deleted"):
             base = (f"p2p://dm/{scope[len('friend/'):]}" if scope.startswith("friend/")
                     else f"p2p://gchat/{scope[len('group/'):]}")
-            links = [f'<a href="{base}/reply/{msg["id"]}">↩ reply</a>']
+            links = [f'<a href="{base}/reply/{msg["id"]}">↩ reply</a>',
+                     f'<a href="p2p://remind/{scope}/{msg["id"]}">⏰ remind me</a>']
             links += [f'<a href="{base}/react/{msg["id"]}/{quote(e, safe="")}">{emojify_html(e)}</a>' for e in CHAT_QUICK_REACTIONS]
             if msg.get("mine"):
                 links += [f'<a href="{base}/edit/{msg["id"]}">✏ edit</a>', f'<a href="{base}/delete/{msg["id"]}">🗑 delete</a>']
@@ -14291,25 +15347,198 @@ def group_owner_chain(start_owner: str, posts: list[Any]) -> str:
     return owner
 
 
+class GroupRoleBook:
+    """Who may do what in a group, at any moment: the owner and admins everything; everyone else the rights of
+    "everyone" plus those of their role — as they were at that time (rights change; old messages keep counting)."""
+
+    def __init__(self, owner: str, admins: Any) -> None:
+        self.owner, self.admins = owner, set(admins or [])
+        self.moderators = ({owner} | self.admins) - {""}
+        self._everyone: list[tuple[float, frozenset[str]]] = [(float("-inf"), frozenset(EVERYONE_DEFAULT_PERMS))]
+        self._roles: dict[str, list[tuple[float, Optional[dict[str, Any]]]]] = {}
+        self._assign: dict[str, list[tuple[float, str]]] = {}
+
+    @staticmethod
+    def _at(timeline: list[tuple[float, Any]], ts: float) -> Any:
+        for when, value in reversed(timeline):  # timelines are appended in time order
+            if when <= ts:
+                return value
+        return None
+
+    def set_everyone(self, ts: float, perms: Any) -> None:
+        self._everyone.append((ts, frozenset(perms)))
+
+    def set_role(self, ts: float, rid: str, info: Optional[dict[str, Any]]) -> None:
+        self._roles.setdefault(rid, []).append((ts, info))
+
+    def set_assign(self, ts: float, node: str, rid: str) -> None:
+        self._assign.setdefault(node, []).append((ts, rid))
+
+    def role_of(self, node: str, ts: float = float("inf")) -> Optional[dict[str, Any]]:
+        rid = self._at(self._assign.get(node, []), ts)
+        return self._at(self._roles.get(rid, []), ts) if rid and rid != EVERYONE_ROLE else None
+
+    def perms(self, node: str, ts: float = float("inf")) -> set[str]:
+        if node in self.moderators:
+            return set(ROLE_PERM_KEYS)
+        out = set(self._at(self._everyone, ts) or ())
+        role = self.role_of(node, ts)
+        return out | set(role["perms"]) if role else out
+
+    def can(self, node: str, perm: str, ts: float = float("inf")) -> bool:
+        return perm in self.perms(node, ts)
+
+    def rank(self, node: str, ts: float = float("inf")) -> float:
+        if node == self.owner:
+            return 1e9
+        if node in self.admins:
+            return 1e8
+        role = self.role_of(node, ts)
+        return float(role["rank"]) if role else float("-inf")
+
+
+def role_op_allowed(book: GroupRoleBook, author: str, op: dict[str, Any], ts: float, roles: dict[str, dict[str, Any]],
+                    everyone: Any, assigned: dict[str, str], removed: set[str]) -> bool:
+    """May *author* make this role change? The owner and admins always; members with "Manage roles" only for roles
+    below their own, for members below them, and only with rights they have themselves."""
+    rid = op["id"]
+    if rid in removed:
+        return False  # a removed role stays removed
+    staff = author in book.moderators
+    if not staff and not book.can(author, "roles", ts):
+        return False
+    mine, own_perms = book.rank(author, ts), book.perms(author, ts)
+
+    def rank_of(role_id: str) -> float:
+        return float(roles[role_id]["rank"]) if role_id in roles else float("-inf")
+
+    if op["action"] == "assign":
+        target = op["who"]
+        if target in book.moderators or (rid != EVERYONE_ROLE and rid not in roles):
+            return False
+        return staff or (rank_of(assigned.get(target, EVERYONE_ROLE)) < mine and rank_of(rid) < mine)
+    if op["action"] == "delete":
+        return rid in roles and (staff or rank_of(rid) < mine)
+    old = set(everyone) if rid == EVERYONE_ROLE else set(roles[rid]["perms"]) if rid in roles else set()
+    if rid != EVERYONE_ROLE and rid not in roles and len(roles) >= ROLE_MAX:
+        return False
+    if staff:
+        return True
+    changed = old ^ set(op["perms"])
+    if not changed <= own_perms:
+        return False
+    if rid == EVERYONE_ROLE:
+        return True
+    return (rid not in roles or rank_of(rid) < mine) and op["rank"] < mine
+
+
+def role_may_govern(group: Any, groups: Any, author: str, action: str, target: str) -> bool:
+    """A member whose role has "Remove members" / "Ban" may remove / ban (and unban) people below them."""
+    need = {"kick": "kick", "ban": "ban", "unban": "ban"}.get(action)
+    if not need or group is None or not _is_hex(target, 64):
+        return False
+    book: GroupRoleBook = group_chat_state(group, groups)["book"]
+    return book.can(author, need) and target not in book.moderators and book.rank(target) < book.rank(author)
+
+
 def group_chat_state(group: Any, groups: Any) -> dict[str, Any]:
-    """Group-wide settings members agree on from signed posts: disappearing-message timer and removed files.
-    Only the owner and admins can change them (checked against the signature's author)."""
-    moderators = {getattr(group, "owner", "")} | set(getattr(group, "admins", []) or [])
-    moderators.discard("")
+    """Group-wide settings members agree on from signed posts: roles and rights, channels, the disappearing-message
+    timer, who can write and removed files — each change checked against the rights its signer had at the time."""
+    book = GroupRoleBook(getattr(group, "owner", ""), getattr(group, "admins", []))
+    moderators = book.moderators
     log = groups.log(group.group_id) if (groups is not None and hasattr(groups, "log")) else None
     ttl, ttl_at, removed = 0, -1.0, set()
     mode, mode_at = "open", -1.0
-    for post in (log.posts("chat") if log is not None else []):
+    channels: dict[str, dict[str, Any]] = {}
+    channel_at: dict[str, float] = {}
+    gone: set[str] = set()
+    roles: dict[str, dict[str, Any]] = {}
+    everyone: set[str] = set(EVERYONE_DEFAULT_PERMS)
+    assigned: dict[str, str] = {}
+    roles_gone: set[str] = set()
+    need = {"channel": "channels", "ttl": "timer", "mode": "timer", "remove_file": "delete"}
+    for post in sorted(log.posts("chat") if log is not None else [], key=lambda p: (p.ts, p.post_id)):
         op = decode_chat_extra(post.text).get("op")
-        if not op or post.author not in moderators:
+        if not op:
             continue
-        if op["kind"] == "ttl" and post.ts > ttl_at:
+        if op["kind"] == "role":
+            if not role_op_allowed(book, post.author, op, post.ts, roles, everyone, assigned, roles_gone):
+                continue
+            rid = op["id"]
+            if op["action"] == "assign":
+                assigned[op["who"]] = rid
+                book.set_assign(post.ts, op["who"], rid)
+            elif op["action"] == "delete":
+                roles.pop(rid, None)
+                roles_gone.add(rid)
+                book.set_role(post.ts, rid, None)
+            elif rid == EVERYONE_ROLE:
+                everyone = set(op["perms"])
+                book.set_everyone(post.ts, everyone)
+            else:
+                info = {"id": rid, "name": op["name"], "color": op["color"], "rank": op["rank"],
+                        "perms": tuple(op["perms"]), "created": roles.get(rid, {}).get("created", post.ts)}
+                roles[rid] = info
+                book.set_role(post.ts, rid, info)
+            continue
+        if op["kind"] not in need or not book.can(post.author, need[op["kind"]], post.ts):
+            continue
+        if op["kind"] == "channel":  # a removed channel stays removed (its id can't come back)
+            if op["id"] in gone or post.ts < channel_at.get(op["id"], -1.0):
+                continue
+            channel_at[op["id"]] = post.ts
+            if op["action"] == "delete":
+                gone.add(op["id"])
+                channels.pop(op["id"], None)
+            elif op["id"] in channels or len(channels) < CHANNEL_MAX:
+                created = channels.get(op["id"], {}).get("created", post.ts)
+                channels[op["id"]] = {"id": op["id"], "name": op["name"], "topic": op["topic"], "who": op["who"],
+                                      "roles": [r for r in op.get("roles", []) if r in roles], "created": created}
+        elif op["kind"] == "ttl" and post.ts > ttl_at:
             ttl, ttl_at = op["value"], post.ts
         elif op["kind"] == "mode" and post.ts > mode_at:
             mode, mode_at = op["value"], post.ts
         elif op["kind"] == "remove_file":
             removed.add(op["id"])
-    return {"ttl": ttl, "removed_files": removed, "moderators": moderators, "mode": mode, "mode_at": mode_at}
+    ordered = dict(sorted(channels.items(), key=lambda kv: (kv[1]["created"], kv[0])))
+    for info in ordered.values():  # roles removed after the channel was set up can't write there any more
+        info["roles"] = [r for r in info["roles"] if r in roles]
+    ranked = dict(sorted(roles.items(), key=lambda kv: (-kv[1]["rank"], kv[1]["created"], kv[0])))
+    return {"ttl": ttl, "removed_files": removed, "moderators": moderators, "mode": mode, "mode_at": mode_at,
+            "channels": ordered, "removed_channels": gone, "roles": ranked, "everyone": everyone,
+            "assigned": {n: r for n, r in assigned.items() if r in roles}, "book": book, "can": book.can}
+
+
+def channel_may_write(state: dict[str, Any], channel: str, author: str, ts: float = float("inf")) -> bool:
+    """Can *author* write in this channel ("" = #general) at *ts*?"""
+    book: GroupRoleBook = state["book"]
+    if author in book.moderators:
+        return True
+    info = state["channels"].get(channel) if channel else None
+    if info is None or info["who"] == "all":
+        return book.can(author, "send", ts)
+    if info["who"] == "roles":
+        role = book.role_of(author, ts)
+        return role is not None and role["id"] in info["roles"]
+    return False
+
+
+GROUP_CHAT_PAGE_RE = re.compile(r"group:([0-9a-f]{64}):chat(?::([0-9a-f]{64}))?")
+
+
+def group_chat_page(iid: str) -> Optional[tuple[str, str]]:
+    """"group:<id>:chat" → (<id>, "") · "group:<id>:chat:<channel>" → (<id>, <channel>) · anything else → None."""
+    m = GROUP_CHAT_PAGE_RE.fullmatch(iid or "")
+    return (m.group(1), m.group(2) or "") if m else None
+
+
+def message_channel(extra: dict[str, Any], state: dict[str, Any]) -> Optional[str]:
+    """The channel a message shows in: its own, "" (#general) — also when its channel isn't known here yet —
+    or None when its channel was removed."""
+    ch = str(extra.get("ch", ""))
+    if not ch or ch in state.get("channels", {}):
+        return ch
+    return None if ch in state.get("removed_channels", set()) else ""
 
 
 def chat_mode_allows(state: dict[str, Any], author: str, ts: float, last_ts: Optional[float]) -> bool:
@@ -14319,11 +15548,14 @@ def chat_mode_allows(state: dict[str, Any], author: str, ts: float, last_ts: Opt
         return True
     if state["mode"] == "announce":
         return False
+    if "book" in state and state["book"].can(author, "slow", ts):
+        return True
     gap = {"slow30": 30, "slow300": 300}.get(state["mode"], 0)
     return last_ts is None or last_ts < state.get("mode_at", -1.0) or ts - last_ts >= gap
 
 
-def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any]) -> list[dict[str, Any]]:
+def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any], channel: Optional[str] = None) -> list[dict[str, Any]]:
+    """The group chat's messages — of one channel ("" = #general), or of every channel (None)."""
     groups = ctx.get("groups")
     log = groups.log(group.group_id) if (groups is not None and hasattr(groups, "log")) else None
     me = str(ctx.get("node_id", ""))
@@ -14346,7 +15578,7 @@ def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any]) -> list[dict
             label = f"{post.author[:8]}…"
         msg = {"author_id": post.author, "author_label": label, "mine": post.author == me, "ts": post.ts, "text": text,
                "attach": attach, "id": post.post_id, "reply": extra.get("reply"), "pinned": post.post_id in pins,
-               "group_reactions": {}, "_extra": extra}
+               "group_reactions": {}, "_extra": extra, "_ch": extra.get("ch", "")}
         out.append(msg)
         by_id[post.post_id] = msg
     state = group_chat_state(group, groups)
@@ -14356,7 +15588,24 @@ def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any]) -> list[dict
         if chat_mode_allows(state, msg["author_id"], msg["ts"], last_by.get(msg["author_id"])):
             allowed.append(msg)
             last_by[msg["author_id"]] = msg["ts"]
-    out = allowed
+    out = []
+    for msg in allowed:  # the channel it belongs to; "only owner & admins" channels drop everyone else's messages
+        where = message_channel({"ch": msg.pop("_ch")}, state)
+        if where is None or (channel is not None and where != channel):
+            continue
+        if not channel_may_write(state, where, msg["author_id"], msg["ts"]):
+            continue  # no right to write there (then)
+        book = state["book"]
+        if msg["attach"] and not book.can(msg["author_id"], "files", msg["ts"]):
+            msg["attach"], msg["moderated"] = None, True
+        if not book.can(msg["author_id"], "polls", msg["ts"]):
+            msg["_extra"].pop("poll", None)
+            msg["_extra"].pop("event", None)
+        role = book.role_of(msg["author_id"], msg["ts"])
+        if role is not None:
+            msg["role_color"], msg["role_name"] = role["color"], role["name"]
+        msg["channel"] = where
+        out.append(msg)
     cutoff = time.time() - state["ttl"] if state["ttl"] else 0
     for msg in out:
         extra_body = msg.pop("_extra", {})
@@ -14374,11 +15623,15 @@ def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any]) -> list[dict
             target["poll"]["votes"][post.author] = op["value"]
         elif op["kind"] == "rsvp" and target.get("event"):
             target["event"]["rsvps"][post.author] = op["value"]
-        elif op["kind"] == "delete" and post.author != target["author_id"] and post.author in state["moderators"]:
+        elif op["kind"] == "delete" and post.author != target["author_id"] and (
+                post.author in state["moderators"]
+                or (target["author_id"] not in state["moderators"] and state["book"].can(post.author, "delete", post.ts))):
             target.update(text="", attach=None, deleted=True, group_reactions={}, reply=None, moderated=True)
         elif op["kind"] in ("vote", "rsvp", "ttl", "remove_file", "owner"):
             continue
         elif op["kind"] == "react":
+            if not state["book"].can(post.author, "react", post.ts):
+                continue
             if op.get("emoji"):
                 target["group_reactions"][post.author] = op["emoji"]
             else:
@@ -14391,7 +15644,8 @@ def _group_chat_messages(group: "GroupRecord", ctx: dict[str, Any]) -> list[dict
     if cutoff:
         out = [m for m in out if m["ts"] >= cutoff]  # disappearing messages (also deleted from disk)
     for msg in out:
-        msg["can_moderate"] = me in state["moderators"] and not msg["mine"]
+        msg["can_moderate"] = not msg["mine"] and (me in state["moderators"] or (
+            msg["author_id"] not in state["moderators"] and state["book"].can(me, "delete")))
         if msg.get("poll"):
             votes = msg["poll"].pop("votes")
             msg["poll"]["counts"] = [sum(1 for v in votes.values() if v == i) for i in range(len(msg["poll"]["options"]))]
@@ -14500,6 +15754,17 @@ def _friends_body(ctx: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _chat_head(head: str, more: str, notes: list[str] = ()) -> str:
+    """The bar at the top of a chat: stays in view while the conversation scrolls; the less-used settings are under
+    "⋯ More" (opened, it scrolls by itself, so it never covers the whole chat). The new interface shows them in its
+    ⓘ Details panel instead."""
+    summary = "⋯ More" + (" · " + " · ".join(notes) if notes else "")
+    details = '<p class="web-only"><a href="#zn-details">ⓘ Details</a>' + (
+        ' <span class="muted">· ' + " · ".join(notes) + "</span>" if notes else "") + "</p>"
+    return (f'<div class="chat-head">{head}{details}<details class="chat-more" id="chat-more"><summary>{summary}</summary>'
+            f'<div class="more-body">{more}</div></details></div>')
+
+
 def _chat_tools(chat: str, ctx: dict[str, Any]) -> str:
     """🔕 mute · 🖼 media · 💾 export — the same for friend chats ("friend:<id>") and group chats ("group:<id>")."""
     settings = ctx.get("settings")
@@ -14519,7 +15784,7 @@ def chat_messages_for(chat: str, ctx: dict[str, Any]) -> tuple[str, list[dict[st
         return friends.label(ident), _friend_messages(ident, ctx)
     groups = ctx.get("groups")
     group = groups.get(ident) if kind == "group" and groups is not None and hasattr(groups, "get") else None
-    return (group.name, _group_chat_messages(group, ctx)) if group is not None else ("", [])
+    return (group.name, _group_chat_messages(group, ctx, None)) if group is not None else ("", [])
 
 
 def _media_body(chat: str, ctx: dict[str, Any]) -> tuple[str, str]:
@@ -14614,12 +15879,12 @@ def _friend_chat_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
         f"<b>{DM_TTL_LABELS[t]}</b>" if t == ttl else f'<a href="p2p://friend/ttl/{node_id}/{t}">{DM_TTL_LABELS[t]}</a>'
         for t in DM_TTL_CHOICES)
     verified = friends.verified(node_id) if hasattr(friends, "verified") else False
-    head = (f'<p class="muted">⏱ Disappearing messages: {ttl_links}</p>'
-            f'<p>{state} · '
+    head = (f'<p>{state} · '
             + (f'<span style="color:{COLOR_SUCCESS}">✔ verified</span>' if verified else
                f'<a href="{page_address("verify:" + node_id)}">🔐 verify</a>')
-            + f' · <a href="p2p://dm/{node_id}/search">🔍 search</a> · {_chat_tools("friend:" + node_id, ctx)}'
-            f' · <a href="{page_address("introduce:" + node_id)}">🤝 introduce</a>'
+            + f'</p><p><a href="p2p://dm/{node_id}/search">🔍 search</a> · {_chat_tools("friend:" + node_id, ctx)}</p>')
+    more = (f'<p class="muted">⏱ Disappearing messages: {ttl_links}</p>'
+            f'<p><a href="{page_address("introduce:" + node_id)}">🤝 introduce</a>'
             f' · <a href="p2p://friend/rename/{node_id}">rename</a> · '
             f'<a href="{page_address("peer:" + node_id)}">peer details</a> · '
             f'<a href="p2p://friend/remove/{node_id}">remove friend</a></p>')
@@ -14634,7 +15899,12 @@ def _friend_chat_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
                 f'containing “{html_escape(find)}”</p>' + render_chat(hits, ctx, f"friend/{node_id}", "Nothing found."))
         return title, _html_page(title, body)
     folders = [(fid, f) for fid, f in (ctx.get("folders") or []) if f.get("friend") == node_id]
-    head += ("<h3>📁 Shared folders</h3>" + "".join(
+    invites = [(fid, f) for fid, f in folders if f["state"] == "incoming"]
+    if invites:  # waiting for an answer: shown in the bar itself, not tucked away
+        head += "".join(f'<p>📁 <b>{html_escape(f["name"])}</b> — {label} wants to share this folder with you. '
+                        f'<a href="p2p://folder/accept/{fid}">accept</a> · <a href="p2p://folder/decline/{fid}">decline</a></p>'
+                        for fid, f in invites)
+    more += ("<h3>📁 Shared folders</h3>" + "".join(
         (f'<p>📁 <b>{html_escape(f["name"])}</b> — {label} wants to share this folder with you. '
          f'<a href="p2p://folder/accept/{fid}">accept (choose where to keep it)</a> · '
          f'<a href="p2p://folder/decline/{fid}">decline</a></p>') if f["state"] == "incoming" else
@@ -14646,11 +15916,13 @@ def _friend_chat_body(node_id: str, ctx: dict[str, Any]) -> tuple[str, str]:
         '<span class="muted">(stays the same on both computers; up to 1000 files of any size)</span></p>')
     pinned = [m for m in messages if m.get("pinned") and not m.get("deleted")]
     if pinned:
-        head += "<h3>📌 Pinned</h3>" + "".join(
+        more += "<h3>📌 Pinned</h3>" + "".join(
             f'<p class="muted">{emojify_html(html_escape((m.get("text") or (m.get("attach") or {}).get("name") or "")[:160]))}'
             f' — <a href="p2p://dm/{node_id}/unpin/{m["id"]}">unpin</a></p>' for m in pinned)
+    later, waiting = scheduled_block(f"friend:{node_id}", "", ctx)
+    head = _chat_head(head, more, [f"📌 {len(pinned)} pinned"] * bool(pinned) + [f"⏱ {waiting} scheduled"] * bool(waiting))
     body = head + render_chat(messages, ctx, f"friend/{node_id}",
-                              f"Say hi to {html_escape(label)} — type below. You can also send images, memes and files.")
+                              f"Say hi to {html_escape(label)} — type below. You can also send images, memes and files.") + later
     reply = ctx.get("reply_to")
     if reply and reply[0] == node_id:
         body += (f'<p class="muted" style="border-left:3px solid {COLOR_ACCENT_CYAN};padding-left:8px">↩ Replying to '
@@ -14701,7 +15973,7 @@ def _group_notes_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
     gid = group.group_id
     notes = sorted(_board_state(group, ctx)["notes"].values(), key=lambda n: -n["at"])
     rows = "".join(
-        f'<tr><td><a href="{page_address(f"group:{gid}:note:{n["id"]}")}"><b>{html_escape(n["title"])}</b></a></td>'
+        f'<tr><td><a href="{page_address("group:" + gid + ":note:" + n["id"])}"><b>{html_escape(n["title"])}</b></a></td>'
         f'<td class="muted">{html_escape(_member_label(n["by"], ctx))} · {_ago(n["at"])}</td>'
         f'<td class="muted">{n["revisions"]} version{"s" if n["revisions"] != 1 else ""}</td></tr>' for n in notes)
     return (f'<p><a href="p2p://group/{gid}/note_new">＋ New note</a> · <a href="p2p://group/{gid}/tasks">✅ Tasks</a> · '
@@ -14760,25 +16032,53 @@ def _group_tasks_body(group: "GroupRecord", ctx: dict[str, Any]) -> str:
             f'<table style="width:100%"><tr>{"".join(cells)}</tr></table>')
 
 
-def _group_chat_body(group: "GroupRecord", ctx: dict[str, Any], find: str = "") -> str:
+def _channel_bar(group: "GroupRecord", state: dict[str, Any], channel: str, staff: bool) -> str:
+    """# general · # trip-planning · ＋ channel — the group's channels (the new interface lists them in its column)."""
     gid = group.group_id
-    messages = _group_chat_messages(group, ctx)
+    links = [("", "general")] + [(cid, c["name"]) for cid, c in state["channels"].items()]
+    items = [f"<b># {html_escape(name)}</b>" if cid == channel else
+             f'<a href="{page_address(f"group:{gid}:chat" + (":" + cid if cid else ""))}"># {html_escape(name)}</a>'
+             for cid, name in links]
+    if staff:
+        items.append(f'<a href="p2p://group/{gid}/channel/new">＋ channel</a>')
+    return '<p class="classic-only">' + " · ".join(items) + "</p>" if len(items) > 1 else ""
+
+
+def _group_chat_body(group: "GroupRecord", ctx: dict[str, Any], find: str = "", channel: str = "") -> str:
+    gid = group.group_id
     state = group_chat_state(group, ctx.get("groups"))
     me = str(ctx.get("node_id", ""))
+    staff = state["book"].can(me, "channels")
+    timer = state["book"].can(me, "timer")
+    info = state["channels"].get(channel) if channel else None
+    if channel and info is None:
+        return ('<p class="empty">This channel was removed by the group\'s owner or an admin. '
+                f'<a href="{page_address(f"group:{gid}:chat")}">Go to # general</a></p>')
+    messages = _group_chat_messages(group, ctx, None if find else channel)
     ttl_links = " · ".join(
         f"<b>{DM_TTL_LABELS[t]}</b>" if t == state["ttl"] else
-        (f'<a href="p2p://gchat/{gid}/ttl/x/{t}">{DM_TTL_LABELS[t]}</a>' if me in state["moderators"] else DM_TTL_LABELS[t])
+        (f'<a href="p2p://gchat/{gid}/ttl/x/{t}">{DM_TTL_LABELS[t]}</a>' if timer else DM_TTL_LABELS[t])
         for t in GROUP_TTL_CHOICES)
-    head = (f'<p class="muted">Encrypted to group members only · '
-            f'<a href="p2p://group/{gid}/refresh_posts">🔄 sync</a> · '
-            f'<a href="p2p://group/{gid}/files">🧲 files</a> · <a href="p2p://gchat/{gid}/search">🔍 search</a> · '
+    topic = ""
+    if info is not None:
+        topic = (f'<p><b># {html_escape(info["name"])}</b>'
+                 + (f' — <span class="muted">{emojify_html(html_escape(info["topic"]))}</span>' if info["topic"] else "")
+                 + (' <span class="muted">· 📢 only owner &amp; admins write here</span>' if info["who"] == "admins" else
+                    ' <span class="muted">· 📢 only ' + html_escape(", ".join(state["roles"][r]["name"] for r in info["roles"]
+                                                                           if r in state["roles"]) or "owner & admins")
+                    + " (and owner &amp; admins) write here</span>" if info["who"] == "roles" else "")
+                 + (f' · <a href="p2p://group/{gid}/channel/edit/{channel}">✏ edit</a> · '
+                    f'<a href="p2p://group/{gid}/channel/delete/{channel}">🗑 remove</a>' if staff else "") + "</p>")
+    head = (_channel_bar(group, state, channel, staff) + topic
+            + f'<p><a href="p2p://gchat/{gid}/search">🔍 search</a> · '
             f'<a href="p2p://gchat/{gid}/poll">📊 poll</a> · <a href="p2p://gchat/{gid}/event">📅 event</a> · '
-            f'{_chat_tools("group:" + gid, ctx)}</p>'
+            f'<a href="p2p://group/{gid}/files">🧲 files</a> · {_chat_tools("group:" + gid, ctx)}</p>')
+    more = (f'<p class="muted">🔒 Encrypted to group members only · <a href="p2p://group/{gid}/refresh_posts">🔄 sync now</a></p>'
             f'<p class="muted">⏱ Disappearing messages: {ttl_links}'
-            + ("" if me in state["moderators"] else " (the owner or an admin sets this)") + "</p>"
+            + ("" if timer else " (the owner or an admin sets this)") + "</p>"
             + '<p class="muted">✍ Who can write: ' + " · ".join(
                 f"<b>{label}</b>" if value == state["mode"] else
-                (f'<a href="p2p://gchat/{gid}/mode/x/{value}">{label}</a>' if me in state["moderators"] else label)
+                (f'<a href="p2p://gchat/{gid}/mode/x/{value}">{label}</a>' if timer else label)
                 for value, label in (("open", "everyone"), ("announce", "📢 only owner & admins"),
                                      ("slow30", "🐢 slow mode 30 s"), ("slow300", "🐢 slow mode 5 min")))
             + "</p>")
@@ -14790,11 +16090,15 @@ def _group_chat_body(group: "GroupRecord", ctx: dict[str, Any], find: str = "") 
                 f'containing “{html_escape(find)}”</p>' + render_chat(hits, ctx, f"group/{gid}", "Nothing found."))
     pinned = [m for m in messages if m.get("pinned") and not m.get("deleted")]
     if pinned:
-        head += "<h3>📌 Pinned</h3>" + "".join(
+        more += "<h3>📌 Pinned</h3>" + "".join(
             f'<p class="muted">{emojify_html(html_escape((m.get("text") or (m.get("attach") or {}).get("name") or "")[:160]))}'
             f' — <a href="p2p://gchat/{gid}/unpin/{m["id"]}">unpin</a></p>' for m in pinned)
+    later, waiting = scheduled_block(f"group:{gid}", channel, ctx)
+    head = _chat_head(head, more, [f"📌 {len(pinned)} pinned"] * bool(pinned) + [f"⏱ {waiting} scheduled"] * bool(waiting)
+                      + ([f"✍ {dict(GROUP_CHAT_MODE_LABELS).get(state['mode'], state['mode'])}"] if state["mode"] != "open" else []))
     body = head + render_chat(messages, ctx, f"group/{gid}",
-                              "No messages yet — type below to start the conversation. Images and memes work too.")
+                              f"No messages in #{html_escape(info['name'])} yet — type below to start." if info else
+                              "No messages yet — type below to start the conversation. Images and memes work too.") + later
     reply = ctx.get("reply_to")
     if reply and reply[0] == f"group:{gid}":
         body += (f'<p class="muted" style="border-left:3px solid {COLOR_ACCENT_CYAN};padding-left:8px">↩ Replying to '
@@ -14828,30 +16132,73 @@ def _preview(row: dict[str, Any]) -> str:
     return text if len(text) <= 70 else text[:69] + "…"
 
 
+NOTHING_MOVING = '<p class="muted">Nothing moving right now.</p>'
+
+
+def _bar(fraction: float, colour: str = "") -> str:
+    """A small progress/size bar (works in both page engines)."""
+    width = max(0, min(100, round(fraction * 100)))
+    fill = colour or COLOR_ACCENT_CYAN
+    return (f'<div class="bar" style="background-color:{COLOR_BORDER};height:6px;border-radius:3px">'
+            f'<div style="width:{width}%;background-color:{fill};height:6px;border-radius:3px"></div></div>')
+
+
 def _home_body(ctx: dict[str, Any]) -> str:
-    """The start page: are we online, what's my address, what can I do next."""
+    """The start page: are we connected privately, what's happening, what can I do next — plain words first,
+    technical facts behind "Technical details" (or in place, in Advanced)."""
     online = bool(ctx.get("tor_available")) and bool(ctx.get("onion_address"))
     progress = ctx.get("tor_progress")
     friends = ctx.get("friends")
     parts = []
+    name = (friends.profile_name if friends is not None else "") or ""
+    parts.append(f'<p class="welcome"><b style="font-size:1.35em">{html_escape(tr("Welcome back") + (", " + name if name else ""))}</b>'
+                 '<br><span class="muted">Everything here stays on your computer and with the people you choose.</span></p>')
+
+    # -- connection -------------------------------------------------------------------------------------------
+    peers = ctx.get("peers") or []
     if online:
-        online_text = html_escape(tr("● You're online — privately, through Tor."))
-        parts.append(f'<div class="card"><b style="color:{COLOR_SUCCESS}">{online_text}</b>'
-                     f'<br><span class="muted">{html_escape(tr("Nobody you connect with can see your IP address or location."))}</span></div>')
+        online_text = tr("● You're online — privately, through Tor.")
+        state = (f'<b style="color:{COLOR_SUCCESS}">{html_escape(online_text)}</b>'
+                 f'<br><span class="muted">{html_escape(tr("Nobody you connect with can see your IP address or location."))}</span>')
     else:
         what = tr("Connecting to Tor…") + (f" {int(progress)}%" if progress is not None else "")
-        parts.append(f'<div class="card"><b style="color:{COLOR_ACCENT_AMBER}">● {html_escape(what.lstrip("● "))}</b><br><span class="muted">'
-                     f'{html_escape(tr("Nothing is sent until Tor is ready. The first start can take a minute."))}</span></div>')
-    if ctx.get("onion_address"):
-        contact = html_escape(quote(ctx.get("contact", ""), safe=""))
-        parts.append(
-            f"<h3>{html_escape(tr('Your address'))}</h3>"
-            f'<div class="card"><span class="mono">{html_escape(ctx["onion_address"])}</span><br><br>'
-            f'<a href="p2p://copy/{contact}">{html_escape(tr("📋 Copy my contact link"))}</a> &nbsp;·&nbsp; '
-            '<span class="muted">send it to friends — they paste it into their address bar to add you</span>'
-            + ('<br><br><!--zn-qr:contact--><br><span class="muted">…or let them scan this QR code (e.g. to move it '
-               "from a phone to a computer).</span>" if "contact" in ctx.get("qr_keys", ()) else "") + "</div>"
-        )
+        state = (f'<b style="color:{COLOR_ACCENT_AMBER}">● {html_escape(what.lstrip("● "))}</b><br><span class="muted">'
+                 f'{html_escape(tr("Nothing is sent until Tor is ready. The first start can take a minute."))}</span>')
+    tech = _kv_table((
+        ("Your address", html_escape(f'{ctx.get("onion_address")}:{TOR_VIRTUAL_PORT}') if ctx.get("onion_address") else "not published yet"),
+        ("Node id", html_escape(str(ctx.get("node_id", "")))),
+        ("Tor", html_escape(str(ctx.get("tor_source", "")) + (f" · bootstrapped {int(progress)}%" if progress is not None else ""))),
+        ("Connections", f"{len(peers)} now · keeps about {TOR_TARGET_PEERS} · up to {MAX_PEER_SESSIONS} incoming"),
+        ("Protocol", f"ZNP2P/{PROTOCOL_VERSION} · X25519 + HKDF-SHA256 · ChaCha20-Poly1305 · Ed25519-signed"),
+        ("Version", html_escape(__version__)),
+    ))
+    parts.append(f'<div class="card status">{state}{_technical(tech, ctx)}</div>')
+
+    # -- traffic today ----------------------------------------------------------------------------------------
+    today = ctx.get("usage_today") or {}
+    rx_total = sum(int(v[0]) for v in today.values())
+    tx_total = sum(int(v[1]) for v in today.values())
+    labels = {"files": "Files", "websites": "Websites", "chat": "Chats", "groups": "Groups", "search": "Search",
+              "shared folders": "Shared folders", "network": "Network upkeep"}
+    rows = sorted(today.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))
+    total = max(1, rx_total + tx_total)
+    traffic = "".join(
+        f'<tr><td>{html_escape(labels.get(cat, cat.capitalize()))}</td><td style="width:45%">{_bar((v[0] + v[1]) / total)}</td>'
+        f'<td class="muted">↓ {format_bytes(v[0])} · ↑ {format_bytes(v[1])}</td></tr>' for cat, v in rows[:6])
+    parts.append(
+        '<div class="card"><h3>Network traffic today</h3>'
+        f'<p><b style="color:{COLOR_ACCENT_CYAN}">↓ {format_bytes(rx_total)}</b> &nbsp; '
+        f'<b style="color:{COLOR_ACCENT_AMBER}">↑ {format_bytes(tx_total)}</b> &nbsp; '
+        '<span class="muted">— live: the ↓↑ meter at the top of the window (click it for the graph)</span></p>'
+        + (f'<table class="bars">{traffic}</table>' if traffic else '<p class="muted">Nothing sent or received yet today.</p>')
+        + "</div>")
+
+    # -- what to do -------------------------------------------------------------------------------------------
+    parts.append(
+        f"<h3>{html_escape(tr('Quick actions'))}</h3>" + _link_list((
+            ("＋ Add a friend", "p2p://addfriend"), ("📤 Share files", "p2p://share"),
+            ("📦 Share a folder", "p2p://collection/new"), ("🔒 New group", "p2p://group/create"),
+            ("🔑 Join a group", "p2p://group/joinprompt"), ("🌐 New website", "p2p://site/new"))))
     has_name = bool(friends and friends.profile_name)
     has_friend = bool(friends and friends.all("friend"))
     has_share = bool(ctx.get("shared"))
@@ -14864,16 +16211,41 @@ def _home_body(ctx: dict[str, Any]) -> str:
         parts.append(f"<h3>{html_escape(tr('Get started'))}</h3><ul>" + "".join(
             f'<li>{"✅" if done else "○"} ' + (html_escape(label) if done else f'<a href="{url}">{html_escape(label)}</a>')
             + "</li>" for done, label, url in steps) + "</ul>")
+
+    # -- recent chats + transfers, side by side ----------------------------------------------------------------
+    recent = _conversations(ctx)[:4]
+    chats = (_conversation_table(recent) if recent else '<p class="muted">No chats yet — add a friend or join a group.</p>')
+    records = [r for r in (ctx.get("transfers") or []) if r.state == "active"][:3]
+    moving = "".join(
+        f'<p><b>{html_escape(r.name)}</b> <span class="muted">· {"⬇ downloading" if r.direction == "download" else "⬆ sending"}'
+        f' · {int(r.progress * 100)}%{" · paused" if r.paused else ""}</span>{_bar(r.progress)}'
+        + _technical(f'<span class="mono">{r.received}/{r.chunk_count} chunks · {r.peer_count} source(s) · '
+                     f'{html_escape(r.content_id[:16])}…</span>', ctx, "details") + "</p>"
+        for r in records)
+    shared = ctx.get("shared") or []
+    jobs = ctx.get("share_jobs") or []
+    summary = (f'<p class="muted">You share {len(shared)} file{"s" if len(shared) != 1 else ""} '
+               f'({format_bytes(sum(int(getattr(i, "size", 0) or 0) for i in shared))})'
+               + (f" · {len(jobs)} being prepared" if jobs else "") + "</p>")
     parts.append(
-        f"<h3>{html_escape(tr('Quick actions'))}</h3><p>"
-        '<a href="p2p://addfriend">＋ Add friend</a> &nbsp;·&nbsp; <a href="p2p://share">📤 Share a file</a> &nbsp;·&nbsp; '
-        '<a href="p2p://collection/new">📦 Share a folder</a> &nbsp;·&nbsp; '
-        '<a href="p2p://site/new">🌐 Publish a website</a> &nbsp;·&nbsp; <a href="p2p://group/create">🔒 New group</a> '
-        '&nbsp;·&nbsp; <a href="p2p://group/joinprompt">🔑 Join a group</a></p>'
-    )
-    recent = _conversations(ctx)[:5]
-    if recent:
-        parts.append(f"<h3>{html_escape(tr('Recent chats'))}</h3>" + _conversation_table(recent))
+        '<div class="cols">'
+        f'<div class="card"><h3>{html_escape(tr("Recent chats"))}</h3>{chats}'
+        f'<p><a href="{page_address("chats")}">All chats →</a></p></div>'
+        f'<div class="card"><h3>Downloads and sharing</h3>{moving or NOTHING_MOVING}'
+        f'{summary}<p><a href="{page_address("global_index")}">Open Files →</a></p></div>'
+        "</div>")
+
+    # -- your address -----------------------------------------------------------------------------------------
+    if ctx.get("onion_address"):
+        contact = html_escape(quote(ctx.get("contact", ""), safe=""))
+        parts.append(
+            f"<h3>{html_escape(tr('Your address'))}</h3>"
+            f'<div class="card"><span class="mono">{html_escape(ctx["onion_address"])}</span><br><br>'
+            f'<a href="p2p://copy/{contact}">{html_escape(tr("📋 Copy my contact link"))}</a> &nbsp;·&nbsp; '
+            '<span class="muted">send it to friends — they paste it into their address bar to add you</span>'
+            + ('<br><br><!--zn-qr:contact--><br><span class="muted">…or let them scan this QR code (e.g. to move it '
+               "from a phone to a computer).</span>" if "contact" in ctx.get("qr_keys", ()) else "") + "</div>"
+        )
     sites = ctx.get("sites") or []
     if sites:
         parts.append("<h3>Your websites</h3><ul>" + "".join(
@@ -14916,6 +16288,15 @@ def _conversation_table(rows: list[dict[str, Any]]) -> str:
 
 def _chats_body(ctx: dict[str, Any]) -> str:
     rows = _conversations(ctx)
+    if ctx.get("modern"):
+        # the new interface: Chats are your private conversations; each group is its own place in the sidebar
+        rows = [r for r in rows if r["page"].startswith("friend:")]
+        head = ('<p><a href="p2p://addfriend">＋ Add friend</a> <span class="muted">· group chats are in each group '
+                "on the left</span></p>")
+        if not rows:
+            return head + ('<p class="empty">No private chats yet. Add a friend with their contact link — everything is '
+                           "end-to-end encrypted and travels through Tor.</p>")
+        return head + _conversation_table(rows)
     head = ('<p><a href="p2p://addfriend">＋ Add friend</a> &nbsp;·&nbsp; <a href="p2p://group/create">＋ New group</a> '
             '&nbsp;·&nbsp; <a href="p2p://group/joinprompt">🔑 Join group</a></p>')
     if not rows:
@@ -15100,10 +16481,6 @@ def _switch_row(ctx: dict[str, Any], key: str, label: str, note: str = "") -> tu
 
 def _privacy_extras(ctx: dict[str, Any]) -> str:
     settings = ctx.get("settings")
-    bridges = settings.get("bridges") if settings is not None else ""
-    bridge_links = " · ".join(
-        f"<b>{label}</b>" if value == bridges else f'<a href="p2p://set/bridges/{value or "none"}">{label}</a>'
-        for value, label in (("", "none"), ("snowflake", "snowflake"), ("obfs4", "obfs4"), ("webtunnel", "webtunnel")))
     rows = (
         _switch_row(ctx, "invisible", "👻 Invisible mode",
                     "Stay connected, but friends see you as offline. (Their ZeroNode still knows a connection exists.)"),
@@ -15118,29 +16495,16 @@ def _privacy_extras(ctx: dict[str, Any]) -> str:
                     "Friends see “typing…” while you write to them (and you see theirs). Off by default: it shows when you're active."),
         _switch_row(ctx, "read_receipts", "✓✓ Read receipts",
                     "Friends see when you've read their messages. Off by default."),
-        _switch_row(ctx, "notify", "🔔 Desktop notifications"),
-        _switch_row(ctx, "notify_text", "🔔 …show the message text",
-                    "Off = only \"New private message\": your computer's notification history keeps no chat text."),
-        ("🔊 Sound", " · ".join(
-            f"<b>{label}</b>" if value == (settings.get("notify_sound") if settings is not None else "chime") else
-            f'<a href="p2p://set/notify_sound/{value}">{label}</a>' for value, label in NOTIFY_SOUNDS)
-            + '<br><span class="muted">for new messages and mentions. Each chat can be muted on its own (🔕 at the top '
-              "of the chat).</span>"),
-        _switch_row(ctx, "event_reminders", "📅 Event reminders",
-                    "15 minutes before, and when it starts — for group events you answered “yes” or “maybe” to."),
-        ("🌙 Quiet hours", " · ".join(
-            f"<b>{label}</b>" if value == (settings.get("quiet_hours") if settings is not None else "") else
-            f'<a href="p2p://set/quiet_hours/{value or "off"}">{label}</a>' for value, label in QUIET_HOURS_CHOICES)
-            + '<br><span class="muted">no sounds or pop-ups at night; messages still arrive and the unread counts '
-              "still show.</span>"),
-        ("🌉 Tor bridges", bridge_links + '<br><span class="muted">For networks that block Tor. Used from the next start '
-                          "(or restart Tor below).</span>"),
+        _switch_row(ctx, "web_previews", "🔗 Web link previews",
+                    "A title and short description under https:// links in chats — fetched through Tor on a circuit of "
+                    "its own (the website never sees your IP), text only: no pictures, no scripts. Off by default: "
+                    "each web link then has a “Preview through Tor” button. zn:// links always get a preview."),
     )
     vault = ctx.get("vault_enabled")
     vault_links = (("🔑 Change the password", "p2p://vault/change"), ("🔓 Remove the password", "p2p://vault/remove")) \
         if vault else (("🔒 Set a password…", "p2p://vault/set"),)
     return (
-        "<h3>Your privacy</h3>" + _kv_table(rows)
+        "<h3>Who sees what</h3>" + _kv_table(rows)
         + "<h3>Password</h3><p>" + ("🔒 <b>Your profile is encrypted.</b> ZeroNode asks for the password at every start."
                                    if vault else "Your profile (keys, chats, friends, groups) is protected only by file "
                                    "permissions. Set a password to keep it encrypted on disk.")
@@ -15161,6 +16525,40 @@ def _privacy_extras(ctx: dict[str, Any]) -> str:
         + '<p class="muted">Overwrites and deletes this ZeroNode profile (identity, chats, friends, groups, downloads) '
           "and closes the app. Asks you to type WIPE first. Can't be undone.</p>"
     )
+
+
+def _notifications_body(ctx: dict[str, Any]) -> str:
+    """🔔 Notifications: pop-ups, sounds, quiet hours and reminders."""
+    settings = ctx.get("settings")
+    rows = (
+        _switch_row(ctx, "notify", "🔔 Desktop notifications"),
+        _switch_row(ctx, "notify_text", "🔔 …show the message text",
+                    "Off = only \"New private message\": your computer's notification history keeps no chat text."),
+        ("🔊 Sound", " · ".join(
+            f"<b>{label}</b>" if value == (settings.get("notify_sound") if settings is not None else "chime") else
+            f'<a href="p2p://set/notify_sound/{value}">{label}</a>' for value, label in NOTIFY_SOUNDS)
+            + '<br><span class="muted">for new messages and mentions. Each chat can be muted on its own (🔕 at the top '
+              "of the chat).</span>"),
+        _switch_row(ctx, "event_reminders", "📅 Event reminders",
+                    "15 minutes before, and when it starts — for group events you answered “yes” or “maybe” to."),
+        ("🌙 Quiet hours", " · ".join(
+            f"<b>{label}</b>" if value == (settings.get("quiet_hours") if settings is not None else "") else
+            f'<a href="p2p://set/quiet_hours/{value or "off"}">{label}</a>' for value, label in QUIET_HOURS_CHOICES)
+            + '<br><span class="muted">no sounds or pop-ups at night; messages still arrive and the unread counts '
+              "still show.</span>"),
+    )
+    return (_kv_table(rows) + '<p class="muted">Each chat can also be muted on its own: open the chat → ⓘ Details '
+            "(or 🔕 at the top of the chat in the desktop app).</p>")
+
+
+def _bridges_row(ctx: dict[str, Any]) -> tuple[str, str]:
+    settings = ctx.get("settings")
+    bridges = settings.get("bridges") if settings is not None else ""
+    links = " · ".join(
+        f"<b>{label}</b>" if value == bridges else f'<a href="p2p://set/bridges/{value or "none"}">{label}</a>'
+        for value, label in (("", "none"), ("snowflake", "snowflake"), ("obfs4", "obfs4"), ("webtunnel", "webtunnel")))
+    return ("🌉 Tor bridges", links + '<br><span class="muted">For networks that block Tor. Used from the next start '
+            "(or restart Tor below).</span>")
 
 
 def _devices_section(ctx: dict[str, Any]) -> str:
@@ -15262,7 +16660,8 @@ def _network_extras(ctx: dict[str, Any]) -> str:
         _switch_row(ctx, "seed_pause_downloading", "⏸ Pause seeding while I download",
                     "Your upload doesn't slow down your own downloads. Files you sent to friends are still served."),
     )
-    return "<h3>Bandwidth</h3>" + _kv_table(rows) + "<h3>Seeding</h3>" + _kv_table(seeding)
+    return ("<h3>Downloads and speed</h3>" + _kv_table(rows) + "<h3>Seeding</h3>" + _kv_table(seeding)
+            + '<p class="muted">Your shared files themselves are in 📁 Files.</p>')
 
 
 def _doctor_body(ctx: dict[str, Any]) -> str:
@@ -15276,7 +16675,7 @@ def _doctor_body(ctx: dict[str, Any]) -> str:
         rows.append((good, "Tor is connected", "Your traffic goes through Tor; your IP address stays hidden."))
     else:
         rows.append((bad, "Tor isn't connected" + (f" yet ({int(progress)}%)" if progress is not None else ""),
-                     "Wait a minute or two. If it stays stuck, your network may block Tor: Settings → Privacy &amp; Tor → "
+                     "Wait a minute or two. If it stays stuck, your network may block Tor: Settings → Network &amp; Tor → "
                      "Tor bridges → snowflake (or obfs4), then restart ZeroNode."))
     rows.append((good, "Your address is published", "Friends can reach you.") if ctx.get("onion_address") else
                 (warn, "Your address isn't published yet", "It appears once Tor is ready; nobody can reach you until then."))
@@ -15289,7 +16688,7 @@ def _doctor_body(ctx: dict[str, Any]) -> str:
     if settings is not None and settings.get("invisible"):
         rows.append((warn, "Invisible mode is on", "Friends see you as offline (you can still chat)."))
     if settings is not None and settings.get("transfers_paused"):
-        rows.append((warn, "Transfers are paused", "Settings → Network → resume all."))
+        rows.append((warn, "Transfers are paused", "Settings → Files &amp; downloads → resume all."))
     if settings is not None and settings.get("bridges"):
         rows.append((good, f"Tor bridges: {html_escape(settings.get('bridges'))}", "Used to get around networks that block Tor."))
     parts = ["<table>" + "".join(f"<tr><td>{icon}</td><td><b>{title}</b><br><span class=\"muted\">{note}</span></td></tr>"
@@ -15355,7 +16754,8 @@ def _appearance_body(ctx: dict[str, Any]) -> str:
     settings = ctx.get("settings")
     theme = settings.get("theme") if settings is not None else "dark"
     scale = int(settings.get("text_scale")) if settings is not None else 100
-    theme_links = " · ".join(f"<b>{t}</b>" if t == theme else f'<a href="p2p://set/theme/{t}">{t}</a>' for t in ("dark", "light"))
+    theme_links = " · ".join(f"<b>{t}</b>" if t == theme else f'<a href="p2p://set/theme/{t}">{t}</a>'
+                             for t in ("dark", "light", "contrast"))
     size_links = " · ".join(f"<b>{v}%</b>" if v == scale else f'<a href="p2p://set/text_scale/{v}">{v}%</a>'
                             for v in (90, 100, 115, 130, 150))
     tray_note = ("Closing the window keeps ZeroNode running — messages, transfers and your sites keep working. "
@@ -15372,8 +16772,84 @@ def _appearance_body(ctx: dict[str, Any]) -> str:
                     "(also in the activity log and terminal) until you press 👁 — for streaming and screen sharing."),
         _switch_row(ctx, "run_in_background", "🗕 Keep running in the background", tray_note),
         _switch_row(ctx, "autostart", "🚀 Start with the computer", "Starts minimized when you log in."),
+        ("🪟 Window", " · ".join(
+            f"<b>{label}</b>" if value == (settings.get("ui_engine") if settings is not None else "new") else
+            f'<a href="p2p://set/ui_engine/{value}">{label}</a>'
+            for value, label in (("new", "new interface"), ("classic", "classic window")))
+         + '<br><span class="muted">After a restart. The new interface needs your system\'s web view (built into '
+           "Windows 10/11; WebKitGTK on Linux) — without it ZeroNode uses the classic window by itself.</span>"),
     )
-    return _kv_table(rows) + _link_list((("👋 Show the welcome guide again", "p2p://welcome"),)) + _web_ui_section(ctx)
+    if ctx.get("modern"):
+        return _layout_look_body(ctx, rows[2:])
+    return _kv_table(rows) + _link_list((("👋 Show the welcome guide again", "p2p://welcome"),))
+
+
+def _look_choice(settings: Any, key: str, choices: Any) -> str:
+    current = settings.get(key) if settings is not None else DEFAULT_SETTINGS[key]
+    return " · ".join(f"<b>{html_escape(label)}</b>" if value == current else
+                      f'<a href="p2p://set/{key}/{value}">{html_escape(label)}</a>' for value, label in choices)
+
+
+def _layout_look_body(ctx: dict[str, Any], computer_rows: Any) -> str:
+    """⚙ Layout & look in the new interface: ready-made looks, colours, font, messages, spacing, the sidebar."""
+    settings = ctx.get("settings")
+
+    def get(key: str) -> Any:
+        return settings.get(key) if settings is not None else DEFAULT_SETTINGS[key]
+
+    cards = "".join(
+        f'<a class="preset{" on" if all(get(k) == v for k, v in values.items()) else ""}" href="p2p://look/preset/{key}">'
+        f'<span class="sw sw-{values["accent"]} sw-{values["theme"]}" aria-hidden="true"></span> <b>{html_escape(name)}</b>'
+        f'<span class="muted">{html_escape(hint)}</span></a>' for key, name, hint, values in LOOK_PRESETS)
+    accent = get("accent")
+    swatches = " ".join(
+        f'<a href="p2p://set/accent/{name}" class="swatch{" on" if name == accent else ""}" title="{name}" '
+        f'aria-label="{name}{" (chosen)" if name == accent else ""}"><span class="sw sw-{name}" aria-hidden="true"></span></a>'
+        for name in LOOK_ACCENTS)
+    rows = (
+        ("How much detail", _look_choice(settings, "detail_level", (("simple", "simple"), ("advanced", "advanced")))
+         + '<br><span class="muted">Simple: plain words, technical facts behind “Technical details”. Advanced: ids, '
+           "addresses and keys shown in place. (Also the switch at the top.)</span>"),
+        ("Theme", _look_choice(settings, "theme", LOOK_CHOICES["theme"])),
+        ("Accent colour", swatches + ('<br><span class="muted">High contrast keeps its yellow.</span>'
+                                      if get("theme") == "contrast" else "")),
+        ("Font", _look_choice(settings, "font", LOOK_CHOICES["font"])
+         + '<br><span class="muted">Inter and the easy-to-read Atkinson Hyperlegible are used when they\'re installed on '
+           "this computer; otherwise a similar font is.</span>"),
+        ("Messages", _look_choice(settings, "message_style", LOOK_CHOICES["message_style"])),
+        ("Spacing", _look_choice(settings, "density", LOOK_CHOICES["density"])),
+        ("Text size", _look_choice(settings, "text_scale", tuple((v, f"{v}%") for v in (90, 100, 115, 130, 150)))),
+        ("ⓘ Details panel in chats", _look_choice(settings, "details_panel", LOOK_CHOICES["details_panel"])),
+        ("Start page", _look_choice(settings, "start_page", LOOK_CHOICES["start_page"])),
+    )
+    preview = ('<div class="card preview"><div class="chat">'
+               '<div class="msg first"><div class="msg-head"><span class="msg-author" style="color:#C4A5FF">Mia</span>'
+               '<span class="msg-time">11:58</span></div><div class="msg-body">Route and packing list are up — have a look '
+               "before Saturday</div></div>"
+               '<div class="msg"><div class="msg-body">14 km, water at km 6 🥾</div></div>'
+               '<div class="msg mine first"><div class="msg-head"><span class="msg-author">You</span>'
+               '<span class="msg-time">12:04</span></div><div class="msg-body">Saturday works for me!</div></div>'
+               '</div><p><a href="#">a link</a> &nbsp; <b>bold text</b> &nbsp; <span class="muted">quiet text</span></p></div>')
+    titles = {iid: text.partition(" ")[2] or text for iid, _parent, text in TREE_STRUCTURE}
+    titles.update(pinned="Pinned chats", groups_root="Groups")
+    hidden = set(get("nav_hidden"))
+    order = nav_arrangement(get("nav_order"))
+    nav_rows = "".join(
+        f'<tr><td>{"<b>" if i not in hidden else "<span class=muted>"}{html_escape(titles.get(i, i))}'
+        f'{"</b>" if i not in hidden else " (hidden)</span>"}</td><td>'
+        + (f'<a href="p2p://look/up/{i}" aria-label="Move {html_escape(titles.get(i, i))} up">↑ up</a>' if n else "")
+        + "</td><td>" + ("" if i == "home" else
+                         f'<a href="p2p://look/{"show" if i in hidden else "hide"}/{i}">{"show" if i in hidden else "hide"}</a>')
+        + "</td></tr>" for n, i in enumerate(order))
+    return ('<p class="muted">Arrange ZeroNode the way you like — changes show at once, in this window and in the web '
+            "interface.</p><h3>Start from a look</h3>" + f'<div class="presets">{cards}</div>'
+            + "<h3>Look</h3>" + _kv_table(rows) + "<h3>Preview</h3>" + preview
+            + "<h3>Sidebar</h3><p class=\"muted\">Move entries up, or hide the ones you don't use (they stay reachable from "
+              "the search bar). Settings and Help stay at the bottom. Pin a friend's chat from its ⓘ Details.</p>"
+            + f'<table class="navorder">{nav_rows}</table>'
+            + "<h3>This computer</h3>" + _kv_table(tuple(computer_rows))
+            + _link_list((("↺ Reset to the default layout", "p2p://look/reset"),
+                          ("👋 Show the welcome guide again", "p2p://welcome"))))
 
 
 def _web_ui_section(ctx: dict[str, Any]) -> str:
@@ -15400,7 +16876,7 @@ def _web_ui_section(ctx: dict[str, Any]) -> str:
                       "Signed by 2 of the 3 release keys, downloaded through Tor; the server restarts afterwards."),)
          if ctx.get("server_mode") else ())
     fingerprint = ctx.get("web_fingerprint", "")
-    return ("<h3>🌐 Web interface</h3><p>Use this ZeroNode from a browser — on this computer, or from your phone or "
+    return ("<p>Use this ZeroNode from a browser — on this computer, or from your phone or "
             "another computer at home. It shows the same pages and does the same things; it's off until you turn it "
             "on, and always asks for its own password.</p>" + _kv_table(rows)
             + (f'<p class="muted">In the home network the browser warns once about the certificate (ZeroNode made it '
@@ -15487,18 +16963,172 @@ class AppWebBackend(WebBackend):
     async def view_html(self, iid: str) -> str:
         return await self._ui(self.app._web_view_html, iid)
 
-    async def click(self, iid: str, url: str, answers: list[Any]) -> dict[str, Any]:
-        return await self._ui(self.app._web_action, iid, url, "", answers, self.server)
+    async def click(self, iid: str, url: str, answers: list[Any], local: bool = False) -> dict[str, Any]:
+        return await self._ui(self.app._web_action, iid, url, "", answers, self.server, local)
 
-    async def address(self, iid: str, text: str, answers: list[Any]) -> dict[str, Any]:
-        return await self._ui(self.app._web_action, iid, "", text, answers, self.server)
+    async def address(self, iid: str, text: str, answers: list[Any], local: bool = False) -> dict[str, Any]:
+        return await self._ui(self.app._web_action, iid, "", text, answers, self.server, local)
 
-    async def send(self, iid: str, text: str, upload: str) -> dict[str, Any]:
-        path = self.server.upload_path(upload) if (upload and self.server is not None) else None
-        return await self._ui(self.app._web_send, iid, text, path)
+    async def send(self, iid: str, text: str, upload: str, path: str = "", local: bool = False,
+                   at: float = 0.0) -> dict[str, Any]:
+        file_path = self.server.upload_path(upload) if (upload and self.server is not None) else None
+        if path and local and Path(path).is_file():  # the app's own window: straight from the system's file dialog
+            file_path = Path(path)
+        return await self._ui(self.app._web_send, iid, text, file_path, at)
+
+    async def conversations(self) -> list[dict[str, Any]]:
+        return await self._ui(self.app._web_conversations)
+
+    def can_pick(self) -> bool:
+        return getattr(self.app, "_native_pick", None) is not None
+
+    def icon_png(self, size: int) -> Optional[bytes]:
+        """ZeroNode's icon for a phone's home screen (made once per size)."""
+        cache = self.__dict__.setdefault("_icons", {})
+        if size not in cache:
+            with contextlib.suppress(Exception):
+                cache[size] = render_icon_png(size)
+        return cache.get(size)
+
+    async def watch(self, cid: str, update: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        if not _is_hex(cid, 64):
+            return {"error": "bad file"}
+        if update is None:
+            return await self._ui(self.app._watch_info, cid)
+        try:
+            pos = float(update.get("pos", 0))
+        except (TypeError, ValueError):
+            return {"error": "bad position"}
+        return await self._ui(self.app._watch_update, cid, str(update.get("state", "")), pos, bool(update.get("here")))
+
+    def media_path(self, content_id: str) -> Optional[Path]:
+        path = self.file_path(content_id)
+        return path if path is not None and path.suffix.lower() in MEDIA_MIME else None
+
+    async def pick(self, kind: str, initial: str) -> Optional[list[str]]:
+        """The system's file dialog in the app's own window (it waits until you choose)."""
+        hook = getattr(self.app, "_native_pick", None)
+        if hook is None or kind not in ("file", "files", "folder", "save"):
+            return None
+        return await asyncio.get_running_loop().run_in_executor(None, hook, kind, str(initial or "")[:300])
 
     async def state(self) -> dict[str, Any]:
-        return {"unread": self.app.friends.total_unread()}
+        app = self.app
+        connected = sum(1 for p in app.peers.all() if p.state == "authenticated")
+        today = {}
+        with contextlib.suppress(Exception):
+            today = app.usage.snapshot()[0].get(datetime.now().strftime("%Y-%m-%d"), {})
+        nav_digest = ""
+        with contextlib.suppress(Exception):
+            nav_digest = hashlib.sha256(json.dumps(self.nav_items(), sort_keys=True).encode()).hexdigest()[:16]
+        return {"unread": app.friends.total_unread(), "history": list(getattr(app, "_traffic_hist", [])),
+                "peers": connected, "tor": bool(app.stats.tor_available), "mode": app.stats.mode, "today": today,
+                "nav_digest": nav_digest, **self._look()}
+
+    async def site(self, url: str, resource: bool, local: bool = False) -> tuple[int, str, bytes, str]:
+        """A ZeroNode website, for the new interface: (status, type, body, redirect-to)."""
+        app = self.app
+        parsed = parse_site_url(url)
+
+        def page(title: str, body: str) -> tuple[int, str, bytes, str]:
+            html = _html_page(title, body).replace("<style>", "<style>", 1)
+            html = re.sub(r"<style>.*?</style>", '<link rel="stylesheet" href="/page.css">', html, count=1, flags=re.S)
+            return 200, "text/html; charset=utf-8", html.encode("utf-8"), ""
+
+        if parsed is None:
+            return page("Website", '<p class="warn">That isn\'t a ZeroNode website address.</p>')
+        host, slug, path = parsed
+        if path == ".follow":
+            name = (await self._ui(lambda: (app._remote_sites_view().get(host, {}).get(slug) or {}).get("name", ""))) or slug
+            followed = await self._ui(app._toggle_follow, host, slug, name)
+            app._post_log("ok", f"🔔 Following '{name}' — you'll be told about new versions." if followed else
+                          f"🔕 No longer following '{name}'.")
+            return 302, "text/plain", b"", "/site?u=" + quote(site_url(host, slug), safe="")
+        if path == ".run":
+            if not local:
+                return page("Website", "<p>This site is an app that needs JavaScript. It can only be opened on the "
+                                       "computer running ZeroNode (in its own window).</p>")
+            address = await app._open_site_app(host, slug)
+            return page("Open it in your browser", f"<p>⚙ This site is an app that needs JavaScript, which ZeroNode's "
+                        "viewer never runs. It's now served <b>only to this computer</b> (no internet access for the "
+                        f'page):</p><p class="mono">{html_escape(address or "")}</p>'
+                        f'<p><a href="p2p://copy/{html_escape(quote(address or "", safe=""))}">📋 Copy the address</a> — '
+                        f'then paste it into your browser. <a href="{html_escape(site_url(host, slug))}">← back</a></p>')
+        if path == ".guestbook" or path.startswith(".comments/"):
+            page_name = path[len(".comments/"):] if path.startswith(".comments/") else ""
+            comments: list[dict[str, Any]] = []
+            note = ""
+            try:
+                status, _ct, body, _sv = await app._site_fetch(host, slug, "guestbook.json", max_bytes=2 * 1024 * 1024)
+                if status == 200:
+                    comments = [c for c in json.loads(body.decode("utf-8")).get("comments", []) if isinstance(c, dict)
+                                and str(c.get("page", "")) == page_name][-500:]
+                elif status != 404:
+                    note = "The guestbook couldn't be loaded right now."
+            except Exception as exc:  # noqa: BLE001
+                note = str(exc)
+            html = await self._ui(app._guestbook_html, host, slug, comments, note, page_name)
+            html = re.sub(r"<style>.*?</style>", '<link rel="stylesheet" href="/page.css">', html, count=1, flags=re.S)
+            return 200, "text/html; charset=utf-8", web_site_html(html, host, slug, ".guestbook").encode("utf-8"), ""
+        try:
+            status, ctype, body, served = await app._site_fetch(
+                host, slug, path, max_bytes=SITE_RESOURCE_MAX if resource else SITE_PAGE_MAX, timeout=90)
+        except Exception as exc:  # noqa: BLE001
+            status, ctype, body, served = 0, "", str(exc).encode("utf-8", "replace"), path
+        kind = ctype.split(";")[0].strip().lower()
+        if resource:  # a picture or a stylesheet of the page — nothing else is loaded
+            if status != 200:
+                return 404, "text/plain", b"", ""
+            if kind.startswith("image/") or is_image_name(path):
+                png = await asyncio.get_running_loop().run_in_executor(None, reencode_web_image, body)
+                return (200, "image/png", png, "") if png else (404, "text/plain", b"", "")
+            if kind == "text/css" or path.lower().endswith(".css"):
+                css = _CSS_FETCH_CALL_RE.sub("none", _CSS_IMPORT_RE.sub("", body[:1024 * 1024].decode("utf-8", "replace")))
+                return 200, "text/css; charset=utf-8", css.encode("utf-8"), ""
+            return 404, "text/plain", b"", ""
+        if status != 200:
+            reason = {404: "This page doesn't exist — or the site isn't shared with you.",
+                      429: "The site is busy right now — try again in a minute.",
+                      0: body.decode("utf-8", "replace")}.get(status, f"The site answered with an error ({status}).")
+            return page("Couldn't open the site", f'<p class="warn">{html_escape(reason)}</p><p class="muted">ZeroNode '
+                        "sites are only reachable inside ZeroNode, while their owner's ZeroNode — or someone keeping a "
+                        "copy — is running.</p>")
+        if kind in ("text/html", "application/xhtml+xml"):
+            text = body.decode("utf-8", "replace")
+            comments_link = (f'<a href="{html_escape(site_url(host, slug, ".comments/" + served))}">Comments on this '
+                             "post</a> · 💬 " if served.startswith("posts/") else "")
+            followed = f"{host}/{slug}" in app.settings.get("followed_sites")
+            banner = (f'<p style="background:#1d2433;color:#e6e8ee;padding:8px 12px;font:13px sans-serif;margin:0">'
+                      "⚙ This site is an app that needs JavaScript, which ZeroNode's viewer doesn't run. "
+                      f'<a href="{html_escape(site_url(host, slug, ".run"))}">▶ Open it in your browser</a></p>'
+                      if site_needs_scripts(text) else "")
+            note = await self._ui(app._site_note, host, slug)
+            last = (app._site_last.get((host, slug)) or {}).get("head")
+            if last:
+                await self._ui(app._mark_site_seen, host, slug, int(last["version"]))
+            html = ((f'<div style="background:#2a2f3a;color:#e8c46a;padding:6px 10px;font:13px sans-serif">'
+                     f"{html_escape(note)}</div>" if note else "") + banner + prepare_site_html(text, host, slug)
+                    + f'<p style="margin:24px 0 8px;font:13px sans-serif;color:#888">💬 {comments_link}'
+                    f'<a href="{html_escape(site_url(host, slug, ".guestbook"))}">Guestbook</a> · '
+                    + (f'<a href="{html_escape(site_url(host, slug, ".follow"))}">'
+                       + ("🔕 Unfollow" if followed else "🔔 Follow") + "</a> · " if host != app.node_id else "")
+                    + "added by ZeroNode</p>")
+            return 200, "text/html; charset=utf-8", web_site_html(html, host, slug, served).encode("utf-8"), ""
+        target = "/site?r=1&u=" + quote(site_url(host, slug, served), safe="")
+        if kind.startswith("image/"):
+            html = f'<!doctype html><body style="margin:0;background:#15171c"><img src="{html_escape(target)}" alt=""></body>'
+            return 200, "text/html; charset=utf-8", html.encode("utf-8"), ""
+        if kind.startswith("text/") or kind == "application/json":
+            html = ("<!doctype html><body style=\"background:#15171c;color:#dfe3ea\"><pre>"
+                    + html_escape(body.decode("utf-8", "replace")) + "</pre></body>")
+            return 200, "text/html; charset=utf-8", html.encode("utf-8"), ""
+        return page("File", f"<p>This is a {html_escape(kind or 'binary')} file ({html_escape(format_bytes(len(body)))}). "
+                            "ZeroNode shows a site's pages, pictures and text — not other files.</p>")
+
+    async def quit(self) -> None:
+        quit_fn = getattr(self.app, "_desktop_quit", None)
+        if quit_fn is not None:
+            self.app.runtime.post_to_ui(quit_fn)
 
     def resource(self, kind: str, key: str) -> Optional[bytes]:
         key = key.strip("/")
@@ -15524,12 +17154,87 @@ class AppWebBackend(WebBackend):
         return str(self.app.settings.get("web_password") or "")
 
     def nav_items(self) -> list[dict[str, Any]]:
-        return [{"iid": iid, "label": tr(text), "child": parent is not None} for iid, parent, text in TREE_STRUCTURE]
+        """The sidebar as a tree: the sections, 📌 pinned chats, groups and their parts, your websites, the parts of
+        Files. Chats and Settings have their own column next to the sidebar, so their entries ("column") aren't
+        repeated in the tree; Settings' sections still come along for that column."""
+        app = self.app
+
+        def plain(text: str) -> str:  # "🏠 Home" → "Home" (the interface draws its own icons)
+            head, _, rest = text.partition(" ")
+            return rest if rest and not any(ch.isalnum() for ch in head) else text
+
+        nodes: dict[str, dict[str, Any]] = {}
+        roots: list[dict[str, Any]] = []
+        for iid, parent, text in TREE_STRUCTURE:
+            node = {"iid": iid, "label": plain(tr(text)), "icon": iid, "children": []}
+            nodes[iid] = node
+            (nodes[parent]["children"] if parent in nodes else roots).append(node)
+        online = app._visible_online()
+        nodes["chats"]["column"] = nodes["settings"]["column"] = True
+        unread_total = sum(app.friends.unread(f["node_id"]) for f in app.friends.all("friend"))
+        pinned: list[dict[str, Any]] = []
+        for chat in app.settings.get("pinned_chats"):
+            kind, _, ident = str(chat).partition(":")
+            if kind == "friend" and app.friends.get(ident) and app.friends.get(ident).get("state") == "friend":
+                label = app.friends.label(ident)
+                pinned.append({"iid": f"friend:{ident}", "label": label, "avatar": label[:1].upper() or "?",
+                               "dot": "on" if ident in online else "off", "badge": app.friends.unread(ident), "children": []})
+        if pinned:
+            roots.insert(roots.index(nodes["groups_root"]),
+                         {"iid": "pinned", "label": "Pinned", "section": True, "children": pinned})
+        # Groups: each one is its own place on the left; its channels (chat, notes, tasks, forum, files, admin) open
+        # in the column next to the sidebar, so they aren't repeated in the tree.
+        nodes["groups_root"].update(section=True, link=True, action={"label": "New or join a group", "icon": "plus"})
+        groups = sorted(app.groups.all(), key=lambda g: g.name.lower())
+        for g in groups:
+            g_state = group_chat_state(g, app.groups)
+            nodes["groups_root"]["children"].append({
+                "iid": f"group:{g.group_id}", "label": g.name, "avatar": g.name[:1].upper() or "#", "square": True,
+                "column": True, "staff": g_state["book"].can(app.node_id, "channels"),
+                "channels": [{"iid": f"group:{g.group_id}:chat:{cid}", "label": c["name"], "who": c["who"]}
+                             for cid, c in g_state["channels"].items()],
+                "children": [{"iid": f"group:{g.group_id}:{part}", "label": label, "icon": icon, "children": []}
+                             for part, label, icon in (("chat", "Chat", "chats"), ("files", "Files", "global_index"),
+                                                       ("forum", "Forum", "forum"), ("notes", "Notes", "notes"),
+                                                       ("tasks", "Tasks", "tasks"))
+                             + ((("admin", "Admin panel", "admin"),)
+                                if any(g_state["book"].can(app.node_id, p) for p in STAFF_PERMS) else ())]})
+        nodes["chats"]["badge"] = unread_total
+        requests = len(app.friends.all("incoming"))
+        if requests:
+            nodes["friends"]["badge"] = requests
+        with contextlib.suppress(Exception):
+            seen = float(app.settings.get("inbox_seen") or 0)
+            nodes["inbox"]["badge"] = sum(1 for i in app.settings.get("inbox") if float(i.get("at", 0)) > seen)
+        for site in app.sites.list():
+            nodes["sites"]["children"].append({"iid": f"site:{site['slug']}", "label": site["name"], "icon": "sites",
+                                               "dot": "on" if site.get("enabled", True) else "off", "children": []})
+        moving = sum(1 for r in app.transfers.transfers() if r.state == "active" and not getattr(r, "paused", False))
+        if moving:
+            nodes["global_index"]["badge"], nodes["global_index"]["badge_label"] = moving, "active"
+        connected = sum(1 for p in app.peers.all() if p.state == "authenticated")
+        if connected:
+            nodes["peers"]["note"] = str(connected)
+        # your arrangement (Settings → Layout & look → Sidebar)
+        order, hidden = nav_arrangement(app.settings.get("nav_order")), set(app.settings.get("nav_hidden")) - {"home"}
+        top = sorted((n for n in roots if n["iid"] in NAV_ARRANGEABLE and n["iid"] not in hidden),
+                     key=lambda n: order.index(n["iid"]))
+        return top + [n for n in roots if n["iid"] not in NAV_ARRANGEABLE]
 
     def info(self) -> dict[str, Any]:
         name = self.app.friends.profile_name or ""
+        settings = self.app.settings
         return {"title": f"ZeroNode — {name}" if name else "ZeroNode", "version": __version__,
-                "device": self.app._device_name()}
+                "device": self.app._device_name(), **self._look(),
+                "start": "legal" if int(settings.get("legal_accepted") or 0) < LEGAL_VERSION else settings.get("start_page")}
+
+    def _look(self) -> dict[str, Any]:
+        """How the interface looks (theme, accent, font, …) — the browser applies it to the window and the pages."""
+        settings = self.app.settings
+        return {"theme": settings.get("theme"), "text_scale": int(settings.get("text_scale")),
+                "detail": settings.get("detail_level"), "accent": settings.get("accent"), "font": settings.get("font"),
+                "density": settings.get("density"), "messages": settings.get("message_style"),
+                "details_panel": settings.get("details_panel")}
 
     def log(self, tag: str, message: str) -> None:
         self.app._post_log(tag, message)
@@ -15603,13 +17308,43 @@ def _inbox_body(ctx: dict[str, Any]) -> str:
     items = list(reversed(ctx.get("inbox") or []))
     seen = float(ctx.get("inbox_seen") or 0)
     friends = ctx.get("friends")
-    head = ('<p class="muted">When someone writes <b>@your name</b> (or @everyone, from the owner/an admin) in a group '
+    head = ('<p class="muted">When someone writes <b>@your name</b> (or @everyone, from someone allowed to) in a group '
             "chat or the forum, or answers your forum post or comment, it shows up here — and you get a notification. "
+            "Your ⏰ reminders ring here too. "
             "People find you by the display name you chose (👥 People → change).</p>")
+    settings = ctx.get("settings")
+    upcoming = sorted([("⏱", i, f'<a href="p2p://sched/now/{i["id"]}">send now</a> · <a href="p2p://sched/cancel/{i["id"]}">cancel</a>')
+                       for i in (settings.get("scheduled") if settings is not None else [])]
+                      + [("⏰", r, f'<a href="p2p://remind/cancel/{r["id"]}">cancel</a>')
+                         for r in (settings.get("my_reminders") if settings is not None else [])],
+                      key=lambda t: float(t[1].get("at", 0)))
+    if upcoming:
+        def where(item: dict[str, Any]) -> str:
+            if item.get("page"):
+                return f'<a href="{page_address(item["page"])}">{html_escape(item.get("chat_name", ""))}</a>'
+            kind, _, ident = str(item.get("chat", "")).partition(":")
+            page = f"friend:{ident}" if kind == "friend" else f"group:{ident}:chat" + (f":{item['channel']}" if item.get("channel") else "")
+            name = (friends.label(ident) if kind == "friend" and friends is not None else "")
+            groups = ctx.get("groups")
+            if kind == "group" and groups is not None and groups.get(ident) is not None:
+                name = groups.get(ident).name
+            return f'<a href="{page_address(page)}">{html_escape(name or "the chat")}</a>'
+        head += "<h3>Coming up</h3>" + "".join(
+            f'<p>{mark} <b>{html_escape(when_label(float(i.get("at", 0))))}</b> · '
+            f'{"message to " if mark == "⏱" else "reminder: "}{where(i)} — '
+            f'“{emojify_html(html_escape(str(i.get("text", ""))[:120]))}” <span class="muted">· {links}</span></p>'
+            for mark, i, links in upcoming)
     if not items:
         return head + '<p class="empty">Nothing yet.</p>'
     rows = []
     for item in items[:200]:
+        if item.get("kind") == "reminder":
+            accent = f' style="border-left:4px solid {COLOR_ACCENT_AMBER}"' if float(item.get("at", 0)) > seen else ""
+            rows.append(f'<div class="card"{accent}>⏰ <b>Reminder</b> '
+                        f'· <a href="{page_address(str(item.get("page", "")))}">{html_escape(item.get("group_name", ""))}</a> '
+                        f'<span class="muted">· {html_escape(_ago(float(item.get("ts", 0))))}</span>'
+                        f'<div class="card-body">{emojify_html(html_escape(str(item.get("text", ""))[:300]))}</div></div>')
+            continue
         who = item.get("author", "")
         label = friends.label(who) if friends is not None and hasattr(friends, "is_friend") and friends.is_friend(who) else who[:10] + "…"
         new = float(item.get("at", 0)) > seen
@@ -15617,7 +17352,8 @@ def _inbox_body(ctx: dict[str, Any]) -> str:
         where = "the forum of" if item.get("kind") == "forum" else "the chat of"
         link = (f"p2p://group/{item['group']}/post/{item['topic']}" if item.get("kind") == "forum" and item.get("topic")
                 else f"p2p://group/{item['group']}/chat")
-        rows.append(f'<div class="card"{" style=\"border-left:4px solid " + COLOR_ACCENT_AMBER + "\"" if new else ""}>'
+        accent = f' style="border-left:4px solid {COLOR_ACCENT_AMBER}"' if new else ""
+        rows.append(f'<div class="card"{accent}>'
                     f'<b style="color:{author_color(who)}">{html_escape(label)}</b> {what} in {where} '
                     f'<a href="{link}">🔒 {html_escape(item.get("group_name", ""))}</a> '
                     f'<span class="muted">· {html_escape(_ago(float(item.get("ts", 0))))}</span>'
@@ -15628,12 +17364,27 @@ def _inbox_body(ctx: dict[str, Any]) -> str:
 
 def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
     """Render the dark HTML document for a sidebar node. Returns ``(title, html)``."""
+    if iid == "settings":
+        return "Settings", _html_page("⚙ Settings", _settings_hub_body(ctx))
+    if iid.startswith("sitepages:"):
+        return _site_pages_body(iid[len("sitepages:"):], ctx)
+    if iid.startswith("chatinfo:"):
+        return _chat_info_body(iid[len("chatinfo:"):], ctx)
+    if iid.startswith("fileinfo:"):
+        return _file_info_body(iid[len("fileinfo:"):], ctx)
+    if iid.startswith("play:"):
+        return _player_body(iid[len("play:"):], ctx)
     if iid == "legal":
-        return "Legal", _html_page("⚖ Legal notice & licenses", legal_html())
+        settings = ctx.get("settings")
+        agree = ""
+        if settings is not None and int(settings.get("legal_accepted") or 0) < LEGAL_VERSION:
+            agree = ('<div class="card"><b>Before you start:</b> please read this notice. '
+                     '<a href="p2p://legal/accept">✔ I understand and agree</a> · <a href="p2p://legal/decline">Quit</a></div>')
+        return "Legal", _html_page("⚖ Legal notice & licenses", agree + legal_html())
     if iid == "inbox":
         return "Mentions", _html_page("🔔 Replies & mentions", _inbox_body(ctx))
     if iid == "shared_with_me":
-        return "Shared with me", _html_page("📥 Shared with me", _shared_with_me_body(ctx))
+        return "Shared with me", _html_page("📥 Shared with me", _files_tabs("shared_with_me", ctx) + _shared_with_me_body(ctx))
     if iid == "home":
         return "Home", _html_page("Home", _home_body(ctx))
     if iid == "chats":
@@ -15696,23 +17447,32 @@ def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
     if iid == "peers":
         return "PEERS", _html_page("PEERS", _peers_body(ctx))
     if iid == "transfers":
-        return "TRANSFERS", _html_page("TRANSFERS", _transfers_body(ctx))
+        return "Downloads & uploads", _html_page("Downloads & uploads", _files_tabs("transfers", ctx) + _transfers_body(ctx))
+    if iid == "drops":
+        return "Drop links", _html_page("Drop links", _files_tabs("drops", ctx) + _drops_body(ctx))
+    if iid == "cloud":
+        return "Personal cloud", _html_page("Personal cloud", _files_tabs("cloud", ctx) + _cloud_body(ctx))
     if iid == "global_index":
-        return "CONTENT INDEX", _html_page("CONTENT INDEX", '<p><a href="p2p://share">📤 Share a file</a> &nbsp;·&nbsp; '
-                                           '<a href="p2p://collection/new">📦 Share a whole folder (as one item)</a></p>'
-                                           + _content_index_body(ctx))
+        return "Files", _html_page("Files", _files_tabs("global_index", ctx) + _content_index_body(ctx))
     if iid == "settings_identity":
-        return "NODE IDENTITY", _html_page("NODE IDENTITY", _identity_body(ctx) + _identities_section(ctx))
+        return "You & your devices", _html_page("You & your devices", _identity_body(ctx) + _identities_section(ctx))
     if iid == "settings_network":
-        return "NETWORK & DISCOVERY", _html_page("NETWORK & DISCOVERY", _network_extras(ctx) + _network_body(ctx))
+        return "Network & Tor", _html_page("Network & Tor", _privacy_body(ctx) + _kv_table((_bridges_row(ctx),))
+                                            + "<h3>Peers</h3>" + _network_body(ctx))
     if iid == "settings_privacy":
-        return "PRIVACY & TRANSPORT", _html_page("PRIVACY & TRANSPORT", _privacy_extras(ctx) + _privacy_body(ctx))
+        return "Privacy & safety", _html_page("Privacy & safety", _privacy_extras(ctx))
+    if iid == "settings_notifications":
+        return "Notifications", _html_page("Notifications", _notifications_body(ctx))
+    if iid == "settings_files":
+        return "Files & downloads", _html_page("Files & downloads", _network_extras(ctx))
+    if iid == "settings_web":
+        return "Web interface", _html_page("Web interface", _web_ui_section(ctx))
     if iid == "settings_doctor":
         return "🩺 Connection doctor", _html_page("🩺 Connection doctor", _doctor_body(ctx))
     if iid == "settings_usage":
         return "📊 Data usage", _html_page("📊 Data usage", _usage_body(ctx))
     if iid == "settings_appearance":
-        return "Appearance & system", _html_page("Appearance & system", _appearance_body(ctx))
+        return "Layout & look", _html_page("Layout & look", _appearance_body(ctx))
     if iid == "settings_updates":
         return "UPDATES", _html_page("UPDATES", _updates_body(ctx))
     if iid.startswith("group:") and ":" not in iid[len("group:"):]:
@@ -15736,11 +17496,23 @@ def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
                 title = f"DIAGNOSTICS · {g.name}"
                 return title, _html_page(title, _group_diag_body(g, ctx))
             if sub == "chat":
-                title = f"CHAT · {g.name}"
+                title = f"# general · {g.name}"
                 return title, _html_page(title, _group_chat_body(g, ctx))
+            if _is_hex(sub[len("chat:"):], 64) and sub.startswith("chat:"):
+                info = group_chat_state(g, groups)["channels"].get(sub[len("chat:"):])
+                title = f"# {info['name'] if info else 'removed channel'} · {g.name}"
+                return title, _html_page(title, _group_chat_body(g, ctx, channel=sub[len("chat:"):]))
             if sub.startswith("chat:find:"):
                 title = f"🔍 {g.name}: {sub[len('chat:find:'):]}"
                 return title, _html_page(title, _group_chat_body(g, ctx, find=sub[len("chat:find:"):]))
+            if sub == "admin":
+                title = f"🛡 Admin panel · {g.name}"
+                return title, _html_page(title, _group_admin_body(g, ctx))
+            if sub.startswith("role:") and _is_hex(sub[len("role:"):], 64):
+                rid = sub[len("role:"):]
+                info = group_chat_state(g, groups)["roles"].get(rid)
+                title = f"🛡 {'everyone' if rid == EVERYONE_ROLE else info['name'] if info else 'Role'} · {g.name}"
+                return title, _html_page(title, _group_role_body(g, ctx, rid))
             if sub == "notes":
                 title = f"📝 Notes · {g.name}"
                 return title, _html_page(title, _group_notes_body(g, ctx))
@@ -15802,11 +17574,14 @@ TREE_STRUCTURE: tuple[tuple[str, Optional[str], str], ...] = (
     ("sites", None, "🌐 Websites"),
     ("groups_root", None, "🔒 Groups"),
     ("settings", None, "⚙ Settings"),
-    ("settings_identity", "settings", "🪪 Your address & backup"),
-    ("settings_privacy", "settings", "🛡 Privacy & Tor"),
-    ("settings_network", "settings", "🌐 Network"),
+    ("settings_identity", "settings", "🪪 You & your devices"),
+    ("settings_privacy", "settings", "🛡 Privacy & safety"),
+    ("settings_notifications", "settings", "🔔 Notifications"),
+    ("settings_files", "settings", "📂 Files & downloads"),
+    ("settings_appearance", "settings", "🎨 Layout & look"),
+    ("settings_web", "settings", "🖥 Web interface"),
+    ("settings_network", "settings", "🌐 Network & Tor"),
     ("settings_updates", "settings", "⬆ Updates"),
-    ("settings_appearance", "settings", "🎨 Appearance & system"),
     ("settings_doctor", "settings", "🩺 Connection doctor"),
     ("settings_usage", "settings", "📊 Data usage"),
     ("help", None, "❓ Help"),
@@ -15832,7 +17607,9 @@ PAGE_ALIASES = {
     "files": "global_index", "peers": "peers", "transfers": "transfers", "downloads": "transfers",
     "friends": "friends", "chat": "chats", "messages": "chats",
     "groups": "groups_root", "settings": "settings", "identity": "settings_identity",
-    "network": "settings_network", "privacy": "settings_privacy", "transport": "settings_privacy",
+    "network": "settings_network", "privacy": "settings_privacy",
+    "notifications": "settings_notifications", "webui": "settings_web", "downloads-folder": "settings_files",
+    "appearance": "settings_appearance", "look": "settings_appearance", "transport": "settings_privacy",
     "tor": "settings_privacy", "updates": "settings_updates", "about": "net", "help": "help", "?": "help",
     "legal": "legal", "license": "legal", "licenses": "legal",
 }
@@ -15883,7 +17660,8 @@ def page_address(page: str) -> str:
     return PAGE_SCHEME + "/".join(quote(part, safe="") for part in page.split(":"))
 
 
-_STATIC_PAGE_IDS = {iid for iid in PAGE_ALIASES.values()} | {"net", "global", "settings", "home", "chats", "sites", "directory"}
+_STATIC_PAGE_IDS = {iid for iid in PAGE_ALIASES.values()} | {"net", "global", "settings", "home", "chats", "sites", "directory",
+                                                               "drops", "cloud"}
 
 
 def address_to_page(address: str) -> Optional[str]:
@@ -15908,6 +17686,12 @@ def address_to_page(address: str) -> Optional[str]:
     if kind == "site" and len(parts) == 2 and re.fullmatch(r"[a-z0-9-]{1,48}", parts[1]):
         return page
     if kind == "media" and len(parts) == 3 and parts[1] in ("friend", "group") and _is_hex(parts[2], 64):
+        return page
+    if kind == "sitepages" and len(parts) == 2 and re.fullmatch(r"[a-z0-9-]{1,48}", parts[1]):
+        return page
+    if kind == "chatinfo" and len(parts) == 3 and parts[1] in ("friend", "group") and _is_hex(parts[2], 64):
+        return page
+    if kind in ("fileinfo", "play") and len(parts) == 2 and _is_hex(parts[1], 64):
         return page
     if kind == "group" and len(parts) >= 2 and _is_hex(parts[1], 64):
         return page
@@ -16866,6 +18650,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 self.bind_all(sequence, self._note_activity, add="+")
         self.after(15_000, self._autolock_check)
         self.after(20_000, self._event_reminder_check)
+        self.after(20_000, self._schedule_check)
         self.after(self.LIVE_REFRESH_MS, self._live_refresh)
         # Don't redraw under the mouse while text is being selected / something is being clicked.
         with contextlib.suppress(tk.TclError):
@@ -17217,7 +19002,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if sent:
             self._post_log("net", f"Announced policy change to {sent} peer(s).")
         else:
-            self._post_log("err", "Policy saved locally, but no peers are connected to be told.")
+            self._post_log("sys", "Policy saved — members get it when they're next online (nobody is connected now).")
 
     async def _gossip_governance_task(self, group_id: str, envelope: dict[str, Any]) -> None:
         self.groups.gov_remember(group_id, envelope)  # kept, and re-sent to members who are offline right now
@@ -17225,7 +19010,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if sent:
             self._post_log("net", f"Announced governance change to {sent} peer(s).")
         else:
-            self._post_log("err", "Governance change saved locally, but no peers are connected to be told.")
+            self._post_log("sys", "Saved — members get this change when they're next online (nobody is connected now).")
 
     def _sync_group_posts(self, group_id: str) -> None:
         """Re-announce the group and ask all peers for anything we are missing."""
@@ -18233,7 +20018,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                     self.settings.set("reminders_done", done[-300:])
         except Exception as exc:  # noqa: BLE001 - a reminder problem must never stop the timer
             self._post_log("muted", f"Event reminders: {exc}")
-        with contextlib.suppress(tk.TclError):
+        with contextlib.suppress(*TCL_ERRORS):
             self.after(60_000, self._event_reminder_check)
 
     def _lock_now(self) -> None:
@@ -18280,7 +20065,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         tk.Button(buttons, text="Unlock", command=unlock).pack(side="right")
         tk.Button(buttons, text="Quit ZeroNode", command=lambda: (win.destroy(), self._on_close())).pack(side="left")
         if not has_password:
-            tk.Label(win, text="Tip: set a password (Settings → Privacy & Tor) so only you can unlock.",
+            tk.Label(win, text="Tip: set a password (Settings → Privacy & safety) so only you can unlock.",
                      bg=COLOR_BG_PANEL, fg=COLOR_MUTED, font=(self.ui_font, 9)).pack(anchor="w", pady=(10, 0))
         self._lock_window = win
 
@@ -18329,7 +20114,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     def _toggle_reveal(self) -> None:
         """👁: show private info for PRIVACY_REVEAL_S seconds, or hide it again right away."""
         if not self.settings.get("privacy_screen"):
-            self.log("muted", "The privacy screen is off (Settings → Appearance & system).")
+            self.log("muted", "The privacy screen is off (Settings → Layout & look).")
             return
         if self._privacy_masked():
             self._reveal_until = time.monotonic() + PRIVACY_REVEAL_S
@@ -18430,7 +20215,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     SOCIAL_TYPES = ("friend_request", "friend_accept", "friend_remove", "friend_ack", "dm", "dm_ack", "node_info",
                     "dm_settings", "mail_deposit", "mail_held", "mail", "mail_ack", "dm_op", "dm_op_ack", "friend_intro",
                     "typing", "dm_read", "update_required", "device_link", "device_linked", "device_sync",
-                    "device_dms", "device_dm", "devices", "device_unlink")
+                    "device_dms", "device_dm", "devices", "device_unlink", "watch")
     DEVICE_TYPES = ("device_link", "device_linked", "device_sync", "device_dms", "device_dm", "devices", "device_unlink")
     # Private-chat messages a friend's linked device may send in the friend's name
     ALIASED_TYPES = ("dm", "dm_ack", "typing", "dm_read", "dm_settings", "dm_op", "dm_op_ack")
@@ -18474,6 +20259,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             if self.friends.is_friend(nid):
                 self._typing_seen[nid] = time.monotonic()
                 self.runtime.post_to_ui(self._social_changed, nid)
+            return True
+        if kind == "watch":
+            self._watch_in(message, nid)
             return True
         if kind == "dm_read":
             with contextlib.suppress(TypeError, ValueError):
@@ -18774,15 +20562,18 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         op = {"kind": kind, "id": post_id, **extra}
         if not decode_chat_extra(encode_chat_body("", op=op)).get("op"):
             return False
-        moderator = self.node_id in group_chat_state(group, self.groups)["moderators"]
-        if kind in ("ttl", "remove_file") and not moderator:
-            return False
-        if kind in ("ttl", "remove_file", "mode") and not moderator:
+        state = group_chat_state(group, self.groups)
+        moderator = self.node_id in state["moderators"]
+        need = {"ttl": "timer", "mode": "timer", "remove_file": "delete", "react": "react"}.get(kind)
+        if need and not state["book"].can(self.node_id, need):
             return False
         if kind in ("edit", "delete"):
             log = self.groups.log(group_id)
             target = next((p for p in (log.posts() if log else []) if p.post_id == post_id), None)
-            if target is None or (target.author != self.node_id and not (kind == "delete" and moderator)):
+            # others' chat messages: owner/admins, or a role with "remove messages" (not the owner's or admins')
+            may_remove = moderator or (target is not None and target.kind == "chat" and target.author not in state["moderators"]
+                                       and state["book"].can(self.node_id, "delete"))
+            if target is None or (target.author != self.node_id and not (kind == "delete" and may_remove)):
                 return False  # only your own messages (moderators may remove others')
         body = encode_chat_body("", op=op)
         if len(body) > GROUP_POST_MAX_BYTES:
@@ -18794,11 +20585,721 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.runtime.submit(self._gossip_post_task(group_id, envelope))
         return True
 
-    def _group_special_post(self, group_id: str, **kind: Any) -> bool:
-        """Post a poll or an event to a group chat."""
-        if not self._group_may_write(group_id):
+    # -- drop links (people without ZeroNode) ------------------------------------------------------------------
+    def _drop_list(self) -> list[dict[str, Any]]:
+        return [dict(d) for d in self.settings.get("drops") if isinstance(d, dict)]
+
+    def _drop_get(self, token: str) -> Optional[dict[str, Any]]:
+        return next((d for d in self._drop_list() if d.get("token") == token), None)
+
+    def _drop_save(self, drop: dict[str, Any]) -> None:
+        drops = [d for d in self._drop_list() if d.get("token") != drop["token"]] + [drop]
+        self.settings.set("drops", drops[-100:])
+
+    def _drop_counted(self, token: str) -> bool:
+        """A download starts (drop server, asyncio thread): count it — and say no once the limit is reached."""
+        drop = self._drop_get(token)
+        if drop is None or not drop_is_open(drop) or (int(drop.get("max", -1)) >= 0 and int(drop.get("count", 0)) >= int(drop["max"])):
             return False
-        body = encode_chat_body("", **kind)
+        drop["count"] = int(drop.get("count", 0)) + 1
+        self._drop_save(drop)
+        limit = int(drop.get("max", -1))
+        self._post_log("ok", f"🔗 Someone is downloading “{drop.get('name')}” through your drop link"
+                       + (f" ({drop['count']} of {limit})." if limit >= 0 else f" ({drop['count']} so far)."))
+        if limit >= 0 and drop["count"] >= limit and not drop.get("back"):
+            self.runtime.post_to_ui(self._drop_stop, token, "used up")
+        return True
+
+    def _drop_returned(self, token: str, path: Path, name: str) -> None:
+        drop = self._drop_get(token)
+        if drop is None:
+            return
+        drop["returned"] = (list(drop.get("returned") or []) + [{"name": name, "path": str(path), "at": time.time()}])[-50:]
+        self._drop_save(drop)
+        self._post_log("ok", f"📥 A file came back through your drop link: {name} (saved in {path.parent}).")
+        self._desktop_notify("ZeroNode — drop link", f"A file came back: {name}")
+
+    def _drop_back_dir(self) -> Path:
+        return DOWNLOADS_DIR / "From drop links"
+
+    async def _drop_server_ready(self) -> int:
+        server = getattr(self, "_drop_server", None)
+        if server is None or server.server is None:
+            server = DropServer(self._drop_get, self._drop_counted, self._drop_returned, self._drop_back_dir)
+            await server.start()
+            self._drop_server = server
+        return server.port
+
+    async def _drop_publish(self, token: str) -> Optional[str]:
+        """Give one drop link its onion service (new, or the same address again after a restart)."""
+        drop = self._drop_get(token)
+        if drop is None:
+            return None
+        port = await self._drop_server_ready()
+        made = await self.tor.add_drop_onion(port, str(drop.get("key") or "NEW:ED25519-V3"))
+        if made is None:
+            return None
+        drop = self._drop_get(token) or drop
+        drop.update(onion=made[0], key=made[1])
+        self._drop_save(drop)
+        return made[0]
+
+    def _drop_link(self, drop: dict[str, Any]) -> str:
+        return f"http://{drop['onion']}.onion/drop/{drop['token']}" if drop.get("onion") else ""
+
+    def _drops_republish(self) -> None:
+        for drop in self._drop_list():
+            if drop_is_open(drop) and drop.get("key"):
+                self.runtime.submit(self._drop_publish(drop["token"]))
+
+    def _drop_stop(self, token: str, why: str = "stopped") -> None:
+        drop = self._drop_get(token)
+        if drop is None:
+            return
+        if drop.get("onion"):
+            self.runtime.submit(self.tor.del_drop_onion(str(drop["onion"])))
+        drop.update(stopped=why, key="", onion=drop.get("onion", ""))
+        self._drop_save(drop)
+
+    def _drops_expire(self) -> None:
+        """(Every 20 s) take down drop links that expired."""
+        for drop in self._drop_list():
+            if not drop.get("stopped") and not drop_is_open(drop):
+                self._drop_stop(drop["token"], "expired")
+                self._post_log("sys", f"🔗 The drop link for “{drop.get('name') or 'files back'}” expired.")
+
+    def _drop_dialog(self, path: Optional[Path]) -> None:
+        """🔗 A drop link: how long, how many downloads, send back, password, and the name they see."""
+        if not self.stats.tor_available or not self.tor.control_alive():
+            self.log("err", "Drop links need Tor to be connected (with its control port) — wait a moment and try again.")
+            return
+        title = f"🔗 Drop link for {path.name}" if path else "📥 Ask someone for a file"
+        name = self.friends.profile_name or ""
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "form", "title": title, "submit": "Make the link",
+                                    "prompt": "They open the link in Tor Browser. It's served by your own computer through "
+                                              "Tor (an address of its own) — no upload to any server.",
+                                    "fields": [{"name": "expires", "label": "Link works for", "type": "select", "value": "86400",
+                                                "options": [[str(v), lab] for v, lab in DROP_EXPIRY_CHOICES]}]
+                                    + ([{"name": "max", "label": "Downloads allowed", "type": "select", "value": "1",
+                                         "options": [[str(v), lab] for v, lab in DROP_DOWNLOAD_CHOICES]},
+                                        {"name": "back", "type": "checks",
+                                         "options": [["yes", "They may send files back to me (up to 2 GB)", False]]}]
+                                       if path else [])
+                                    + [{"name": "password", "label": "Password (optional — tell it to them another way)",
+                                        "type": "password", "value": ""},
+                                       {"name": "sender", "label": "Your name on the page (optional)", "type": "text",
+                                        "value": name}]})
+            if not isinstance(answer, dict):
+                return
+            expires, limit = int(answer.get("expires") or 86400), int(answer.get("max") or 1)
+            back = (not path) or "yes" in (answer.get("back") or [])
+            password, sender = str(answer.get("password") or ""), clean_display_name(str(answer.get("sender") or ""))
+        else:
+            expires = int(self._pick_choice("Link works for", [(str(v), lab) for v, lab in DROP_EXPIRY_CHOICES]) or 0)
+            if not expires:
+                return
+            limit = int(self._pick_choice("Downloads allowed", [(str(v), lab) for v, lab in DROP_DOWNLOAD_CHOICES]) or 1) \
+                if path else -1
+            from tkinter import messagebox as _mb, simpledialog as _sd
+            back = (not path) or _mb.askyesno(title, "May they send files back to you (up to 2 GB)?", parent=self)
+            password = _sd.askstring(title, "Password (optional — tell it to them another way):", show="•", parent=self) or ""
+            sender = name
+        if expires not in dict(DROP_EXPIRY_CHOICES) or limit not in dict(DROP_DOWNLOAD_CHOICES):
+            return
+        drop = {"token": secrets.token_urlsafe(18), "name": path.name if path else "", "path": str(path) if path else "",
+                "size": path.stat().st_size if path else 0, "expires": time.time() + expires, "max": limit if path else -1,
+                "count": 0, "back": bool(back), "pw": hash_drop_password(password) if password else "",
+                "sender": sender, "created": time.time(), "returned": []}
+        self._drop_save(drop)
+        future = self.runtime.submit(self._drop_publish(drop["token"]))
+        try:
+            onion = future.result(timeout=30)
+        except Exception:  # noqa: BLE001
+            onion = None
+        if not onion:
+            self._drop_stop(drop["token"], "couldn't start")
+            self.log("err", "Couldn't make the drop link (Tor didn't accept the address) — try again in a moment.")
+            return
+        link = self._drop_link(self._drop_get(drop["token"]) or drop)
+        self._copy_to_clipboard(link)
+        self.log("ok", f"🔗 Drop link ready and copied: {link} — it may take a minute until Tor Browser finds it.")
+        self._load_page("drops")
+
+    def _handle_drop_action(self, segments: list[str]) -> bool:
+        """p2p://drop/{new, ask, file/<content id>, copy/<token>, stop/<token>}"""
+        action, arg = segments[0], (segments[1] if len(segments) > 1 else "")
+        if action == "file" and _is_hex(arg, 64):
+            path = self._content_path(arg)
+            if path and Path(path).is_file():
+                self._drop_dialog(Path(path))
+            else:
+                self.log("err", "That file isn't on this computer.")
+        elif action == "new":
+            from tkinter import filedialog as _fd
+            chosen = _fd.askopenfilename(title="Which file?", parent=self)
+            if chosen and Path(chosen).is_file():
+                self._drop_dialog(Path(chosen))
+        elif action == "ask":
+            self._drop_dialog(None)
+        elif action == "copy":
+            drop = self._drop_get(arg)
+            if drop is not None and self._drop_link(drop):
+                self._copy_to_clipboard(self._drop_link(drop))
+                self.log("ok", "🔗 Link copied.")
+        elif action == "stop":
+            self._drop_stop(arg)
+            self.log("sys", "🔗 Stopped — the link doesn't work anymore.")
+            self._reload_current_page()
+        return True
+
+    # -- watch together ----------------------------------------------------------------------------------------
+    # Play / pause / jumps go straight to the people in the chat who are online now (like "typing…"), never into the
+    # chat's history. Each one is checked: a friend for a private chat, a member of the group for a group.
+    def _watch_state(self) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, str]]:
+        if not hasattr(self, "_watch_sessions"):
+            self._watch_sessions: dict[tuple[str, str], dict[str, Any]] = {}
+            self._watch_joined: dict[str, str] = {}
+        return self._watch_sessions, self._watch_joined
+
+    def _watch_peers(self, chat: str) -> list[PeerRecord]:
+        kind, _, ident = chat.partition(":")
+        if kind == "friend":
+            peer = self.peers.get(ident)
+            return [peer] if peer is not None and peer.state == "authenticated" else []
+        group = self.groups.get(ident)
+        if group is None:
+            return []
+        members = set(self.groups.members(ident)) - set(group.banned) - {self.node_id}
+        return [p for p in self.peers.all() if p.state == "authenticated" and p.node_id in members]
+
+    def _watch_out(self, chat: str, cid: str, state: str, pos: float, here: bool = False) -> int:
+        kind, _, ident = chat.partition(":")
+        message = {"type": "watch", "scope": "friend" if kind == "friend" else ident, "cid": cid, "state": state,
+                   "pos": round(float(pos), 2), "here": bool(here)}
+        peers = self._watch_peers(chat)
+        for peer in peers:
+            self.session.send_to_peer(peer, message)
+        return len(peers)
+
+    def _watch_in(self, message: dict[str, Any], nid: str) -> None:
+        """A play / pause / jump (or "still watching") from someone in one of our chats (asyncio thread)."""
+        cid, state, scope = str(message.get("cid", "")), message.get("state"), str(message.get("scope", ""))
+        try:
+            pos = float(message.get("pos", 0))
+        except (TypeError, ValueError):
+            return
+        if not _is_hex(cid, 64) or state not in ("play", "pause") or not (math.isfinite(pos) and 0 <= pos < 1e7):
+            return
+        if scope == "friend":
+            if not self.friends.is_friend(nid):
+                return
+            chat = f"friend:{nid}"
+        else:
+            group = self.groups.get(scope) if _is_hex(scope, 64) else None
+            if group is None or nid in group.banned or nid not in set(self.groups.members(scope)):
+                return
+            chat = f"group:{scope}"
+        sessions, _joined = self._watch_state()
+        now = time.monotonic()
+        session = sessions.setdefault((chat, cid), {"state": "pause", "pos": 0.0, "at": now, "seq": 0, "by": "",
+                                                    "people": {}})
+        session["people"][nid] = now
+        if not message.get("here") or session["seq"] == 0:
+            session.update(state=state, pos=pos, at=now, by=nid, seq=session["seq"] + 1)
+
+    def _watch_info(self, cid: str) -> dict[str, Any]:
+        """What the player's bar shows: the session you're in, or the ones you could join."""
+        sessions, joined = self._watch_state()
+        now = time.monotonic()
+
+        def label(chat: str) -> str:
+            kind, _, ident = chat.partition(":")
+            if kind == "friend":
+                return self.friends.label(ident)
+            group = self.groups.get(ident)
+            return group.name if group is not None else "a group"
+
+        def people(session: dict[str, Any]) -> list[str]:
+            return [self.friends.label(n) if self.friends.get(n) else n[:8] + "…"
+                    for n, seen in session["people"].items() if now - seen < 25]
+
+        out: dict[str, Any] = {"joined": joined.get(cid, ""), "others": []}
+        for (chat, scid), session in list(sessions.items()):
+            if scid != cid:
+                continue
+            if chat == joined.get(cid):
+                pos = session["pos"] + (now - session["at"] if session["state"] == "play" else 0)
+                out.update(chat_name=label(chat), state=session["state"], pos=round(pos, 2), seq=session["seq"],
+                           by_me=session["by"] == self.node_id, people=people(session))
+            elif people(session):
+                out["others"].append({"chat": chat, "chat_name": label(chat), "people": people(session)})
+        if out["joined"] and "seq" not in out:
+            out.update(chat_name=label(out["joined"]), state="pause", pos=0.0, seq=0, by_me=True, people=[])
+        return out
+
+    def _watch_update(self, cid: str, state: str, pos: float, here: bool = False) -> dict[str, Any]:
+        """The player here was played / paused / moved (or is still open): tell the others watching."""
+        sessions, joined = self._watch_state()
+        chat = joined.get(cid, "")
+        if not chat or state not in ("play", "pause") or not (math.isfinite(pos) and 0 <= pos < 1e7):
+            return {"ok": False}
+        now = time.monotonic()
+        session = sessions.setdefault((chat, cid), {"state": state, "pos": pos, "at": now, "seq": 0, "by": "", "people": {}})
+        if not here:
+            session.update(state=state, pos=pos, at=now, by=self.node_id, seq=session["seq"] + 1)
+        self.runtime.call_in_loop(self._watch_out, chat, cid, state, pos, here)
+        return {"ok": True, "seq": session["seq"]}
+
+    def _handle_watch_action(self, segments: list[str]) -> bool:
+        """p2p://watch/start/<file> · p2p://watch/join/<file>/<friend|group>/<id> · p2p://watch/leave/<file>"""
+        action, cid = segments[0], (segments[1] if len(segments) > 1 else "")
+        if not _is_hex(cid, 64):
+            return True
+        sessions, joined = self._watch_state()
+        if action == "leave":
+            joined.pop(cid, None)
+            self.log("sys", "👥 You're watching on your own again.")
+            return True
+        if action == "join" and len(segments) >= 4 and segments[2] in ("friend", "group") and _is_hex(segments[3], 64):
+            joined[cid] = f"{segments[2]}:{segments[3]}"
+            self.log("ok", "👥 Joined — play, pause and jumps are shared now.")
+            return True
+        if action != "start":
+            return True
+        path = self._content_path(cid)
+        if not path or not Path(path).is_file():
+            self.log("err", "Download the file first.")
+            return True
+        options = [(f"group:{g.group_id}", f"🔒 {g.name}") for g in sorted(self.groups.all(), key=lambda g: g.name.lower())]
+        options += [(f"friend:{f['node_id']}", f"👤 {self.friends.label(f['node_id'])}") for f in self.friends.all("friend")]
+        if not options:
+            self.log("err", "Add a friend or join a group first — then you can watch together.")
+            return True
+        chat = self._pick_choice("👥 Watch together with…", options)
+        if not chat:
+            return True
+        kind, _, ident = chat.partition(":")
+        name = Path(path).name
+        invite = f"🎬 Let's watch “{name}” together — open it and press Join: zn://play/{cid}"
+        _chat_name, messages = chat_messages_for(chat, self._page_context())
+        already = any((m.get("attach") or {}).get("content_id") == cid for m in messages)
+        if already:
+            self._send_chat(kind, ident, invite, channel="")
+        else:  # the others need the file too: it goes along with the invite
+            self._send_chat_file(kind, ident, Path(path), invite, channel="")
+        joined[cid] = chat
+        sessions.setdefault((chat, cid), {"state": "pause", "pos": 0.0, "at": time.monotonic(), "seq": 0, "by": self.node_id,
+                                          "people": {}})
+        self.log("ok", "👥 Invited — play, pause and jumps are shared with whoever joins.")
+        return True
+
+    # -- send later & remind me --------------------------------------------------------------------------------
+    def _ask_when(self, title: str) -> Optional[float]:
+        """When? — quick choices (in 1 hour, tonight, tomorrow morning…) or a date and time you pick."""
+        options = [(str(int(ts)), f"{label} · {when_label(ts)}") for ts, label in schedule_choices(datetime.now())]
+        pick = self._pick_choice(title, options + [("pick", "Pick a date and time…")])
+        if not pick:
+            return None
+        if pick == "pick":
+            default = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 09:00")
+            if getattr(self, "_web_asking", False):
+                answer = self._web_ask({"kind": "form", "title": title, "submit": "OK",
+                                        "fields": [{"name": "when", "label": "Date and time", "type": "datetime",
+                                                    "value": default.replace(" ", "T")}]})
+                text = str(answer.get("when", "")) if isinstance(answer, dict) else ""
+            else:
+                from tkinter import simpledialog as _sd
+                text = _sd.askstring(title, "Date and time (YYYY-MM-DD HH:MM):", initialvalue=default, parent=self) or ""
+            when = parse_when(text)
+        else:
+            when = float(pick)
+        if when is None or when < time.time() + 30:
+            self.log("err", "Pick a time in the future.")
+            return None
+        if when > time.time() + 366 * 86400:
+            self.log("err", "That's more than a year away — pick an earlier time.")
+            return None
+        return when
+
+    def _schedule_message(self, kind: str, ident: str, channel: str, text: str, at: float) -> bool:
+        """⏱ Send later: kept on this computer (or the home server) and sent at that time by this ZeroNode."""
+        text = clean_chat_text(text)
+        items = list(self.settings.get("scheduled"))
+        if not text or kind not in ("friend", "group") or not _is_hex(ident, 64):
+            return False
+        if len(items) >= SCHEDULE_MAX:
+            self.log("err", f"You already have {SCHEDULE_MAX} messages waiting — send or cancel some first.")
+            return False
+        items.append({"id": secrets.token_hex(8), "chat": f"{kind}:{ident}", "channel": channel if _is_hex(channel, 64) else "",
+                      "text": text, "at": float(at), "made": time.time()})
+        self.settings.set("scheduled", items)
+        self.log("ok", f"⏱ Scheduled for {when_label(at)} — sent by this ZeroNode then (or as soon as it runs again).")
+        return True
+
+    def _send_scheduled(self, item: dict[str, Any]) -> None:
+        kind, _, ident = str(item.get("chat", "")).partition(":")
+        late = time.time() - float(item.get("at", 0))
+        ok = self._send_chat(kind, ident, str(item.get("text", "")), channel=str(item.get("channel", "")) if kind == "group" else None)
+        name = (self.friends.label(ident) if kind == "friend" else (self.groups.get(ident).name if self.groups.get(ident) else "a group"))
+        if ok:
+            self.log("ok", f"⏱ Sent your scheduled message to {name}" + (f" ({_duration(int(late))} late — ZeroNode wasn't running)"
+                                                                       if late > 300 else "") + ".")
+        else:
+            self.log("err", f"⏱ Your scheduled message to {name} couldn't be sent: “{str(item.get('text', ''))[:60]}”.")
+
+    def _fire_reminder(self, item: dict[str, Any]) -> None:
+        text = f"⏰ Reminder: “{str(item.get('text', ''))[:120]}” ({item.get('chat_name', '')})"
+        self.log("ok", text)
+        inbox = list(self.settings.get("inbox"))
+        inbox.append({"id": "rem:" + str(item.get("id")), "why": "reminder", "kind": "reminder", "page": item.get("page", ""),
+                      "group_name": item.get("chat_name", ""), "text": str(item.get("text", "")), "ts": time.time(),
+                      "at": time.time(), "author": ""})
+        self.settings.set("inbox", inbox[-300:])
+        if not getattr(self, "headless", False) or getattr(self, "desktop_ui", False):
+            self._notify_bell()
+        self._desktop_notify("ZeroNode — reminder", str(item.get("text", ""))[:120] if self.settings.get("notify_text")
+                             else f"Something in {item.get('chat_name', 'a chat')} — open 🔔 Mentions")
+        self._refresh_friend_tree()
+
+    def _schedule_check(self) -> None:
+        """Every 20 s: send what's due and ring the reminders (also what came due while ZeroNode was off)."""
+        self._schedule_due()
+        with contextlib.suppress(*TCL_ERRORS):
+            self.after(20_000, self._schedule_check)
+
+    def _schedule_due(self) -> None:
+        with contextlib.suppress(Exception):
+            self._drops_expire()
+        try:
+            now = time.time()
+            items = list(self.settings.get("scheduled"))
+            due = [i for i in items if float(i.get("at", 0)) <= now]
+            if due:
+                self.settings.set("scheduled", [i for i in items if i not in due])
+                for item in sorted(due, key=lambda i: float(i.get("at", 0))):
+                    self._send_scheduled(item)
+            rems = list(self.settings.get("my_reminders"))
+            ring = [r for r in rems if float(r.get("at", 0)) <= now]
+            if ring:
+                self.settings.set("my_reminders", [r for r in rems if r not in ring])
+                for item in ring:
+                    self._fire_reminder(item)
+            if due or ring:
+                self._reload_current_page()
+        except Exception as exc:  # noqa: BLE001 - a problem here must never stop the timer
+            self._post_log("muted", f"Scheduled messages: {exc}")
+
+    def _handle_sched_action(self, segments: list[str]) -> bool:
+        """p2p://sched/{now,edit,cancel}/<id> · p2p://remind/{friend,group}/<chat>/<message> · p2p://remind/cancel/<id>"""
+        action, ident = segments[0], (segments[1] if len(segments) > 1 else "")
+        items = list(self.settings.get("scheduled"))
+        item = next((i for i in items if i.get("id") == ident), None)
+        if item is None:
+            return True
+        if action == "cancel":
+            self.settings.set("scheduled", [i for i in items if i is not item])
+            self.log("sys", "⏱ Cancelled — it won't be sent.")
+        elif action == "now":
+            self.settings.set("scheduled", [i for i in items if i is not item])
+            self._send_scheduled(dict(item, at=time.time()))
+        elif action == "edit":
+            if getattr(self, "_web_asking", False):
+                answer = self._web_ask({"kind": "form", "title": "⏱ Edit the scheduled message", "submit": "Save",
+                                        "fields": [{"name": "text", "label": "Message", "type": "textarea",
+                                                    "value": item.get("text", "")}]})
+                text = str(answer.get("text", "")) if isinstance(answer, dict) else ""
+            else:
+                from tkinter import simpledialog as _sd
+                text = _sd.askstring("⏱ Edit the scheduled message", "Message:", initialvalue=item.get("text", ""),
+                                     parent=self) or ""
+            when = self._ask_when("⏱ Send it when?") if clean_chat_text(text) else None
+            if when is not None:
+                item.update(text=clean_chat_text(text), at=when)
+                self.settings.set("scheduled", items)
+                self.log("ok", f"⏱ Saved — scheduled for {when_label(when)}.")
+        self._reload_current_page()
+        return True
+
+    def _handle_remind_action(self, segments: list[str]) -> bool:
+        if segments[0] == "cancel" and len(segments) > 1:
+            self.settings.set("my_reminders", [r for r in self.settings.get("my_reminders") if r.get("id") != segments[1]])
+            self.log("sys", "⏰ Reminder cancelled.")
+            self._reload_current_page()
+            return True
+        if len(segments) < 3 or segments[0] not in ("friend", "group") or not _is_hex(segments[1], 64):
+            return True
+        kind, ident, msg_id = segments[0], segments[1], segments[2]
+        chat = f"{kind}:{ident}"
+        name, messages = chat_messages_for(chat, self._page_context())
+        msg = next((m for m in messages if m.get("id") == msg_id), None)
+        if msg is None:
+            return True
+        rems = list(self.settings.get("my_reminders"))
+        if len(rems) >= REMINDER_MAX:
+            self.log("err", f"You already have {REMINDER_MAX} reminders — let some ring first.")
+            return True
+        when = self._ask_when("⏰ Remind me")
+        if when is None:
+            return True
+        page = (f"friend:{ident}" if kind == "friend"
+                else f"group:{ident}:chat" + (f":{msg['channel']}" if msg.get("channel") else ""))
+        text = msg.get("text") or (msg.get("attach") or {}).get("name") or "a message"
+        rems.append({"id": secrets.token_hex(8), "page": page, "chat_name": name, "text": str(text)[:300], "at": when,
+                     "author": msg.get("author_label", "")})
+        self.settings.set("my_reminders", rems)
+        self.log("ok", f"⏰ I'll remind you {when_label(when)}.")
+        return True
+
+    def _channel_op(self, group_id: str, channel_id: str, action: str, name: str = "", topic: str = "",
+                    who: str = "all", note: str = "", roles: Optional[list[str]] = None) -> bool:
+        """Make / change / remove a channel: a signed post every member's ZeroNode checks (owner and admins only).
+        *note* is the line older versions show in their chat instead."""
+        group = self.groups.get(group_id)
+        if group is None or not group_chat_state(group, self.groups)["book"].can(self.node_id, "channels"):
+            self.log("err", "You can't change this group's channels (the owner, admins or a role with that right can).")
+            return False
+        op = {"kind": "channel", "id": channel_id, "action": action, "name": name, "topic": topic, "who": who,
+              "roles": list(roles or [])}
+        body = encode_chat_body(note, op=op)
+        if not decode_chat_extra(body).get("op") or len(body) > GROUP_POST_MAX_BYTES:
+            return False
+        envelope = self.groups.make_post(self.identity, group_id, "chat", body)
+        if envelope is None:
+            return False
+        self.runtime.submit(self._gossip_post_task(group_id, envelope))
+        return True
+
+    def _role_op(self, group_id: str, op: dict[str, Any]) -> bool:
+        """Send a role change (checked here with the same rule every member applies)."""
+        group = self.groups.get(group_id)
+        if group is None:
+            return False
+        op = dict(op, kind="role")
+        body = encode_chat_body("🛡 roles updated", op=op)
+        clean = decode_chat_extra(body).get("op")
+        state = group_chat_state(group, self.groups)
+        if clean is None or not role_op_allowed(state["book"], self.node_id, clean, time.time(), state["roles"],
+                                                state["everyone"], state["assigned"], set()):
+            self.log("err", "You can't change that (only roles below your own, and only rights you have yourself).")
+            return False
+        envelope = self.groups.make_post(self.identity, group_id, "chat", body)
+        if envelope is None:
+            return False
+        self.runtime.submit(self._gossip_post_task(group_id, envelope))
+        return True
+
+    def _role_form(self, title: str, current: Optional[dict[str, Any]]) -> Optional[tuple[str, str]]:
+        """Name and colour of a role (a form in the web interface, simple questions in the classic window)."""
+        colors = [list(c) for c in ROLE_COLORS]
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "form", "title": title, "submit": "Save",
+                                    "fields": [{"name": "name", "label": "Name (for example Trail leaders)", "type": "text",
+                                                "value": current["name"] if current else ""},
+                                               {"name": "color", "label": "Colour", "type": "select",
+                                                "value": current["color"] if current else ROLE_COLORS[0][0],
+                                                "options": colors}]})
+            if not isinstance(answer, dict):
+                return None
+            name, color = str(answer.get("name", "")), str(answer.get("color", ""))
+        else:
+            from tkinter import simpledialog as _sd
+            name = _sd.askstring(title, "Name (for example Trail leaders):", parent=self,
+                                 initialvalue=current["name"] if current else "") or ""
+            color = current["color"] if current else ROLE_COLORS[0][0]
+        name = clean_chat_text(name)[:32]
+        if not name:
+            return None
+        return name, (color if color in dict(ROLE_COLORS) else ROLE_COLORS[0][0])
+
+    def _handle_role_action(self, group_id: str, action: str, args: list[str]) -> None:
+        """p2p://group/<id>/role/{new, edit/<role>, perm/<role>/<right>/<on|off>, up/<role>, delete/<role>,
+        assign/<member>, unassign/<member>, give/<role>}"""
+        group = self.groups.get(group_id)
+        if group is None:
+            return
+        state = group_chat_state(group, self.groups)
+        book: GroupRoleBook = state["book"]
+        roles = state["roles"]
+        arg = args[0] if args else ""
+
+        def full(rid: str, **change: Any) -> dict[str, Any]:
+            base = ({"name": "everyone", "color": ROLE_COLORS[-1][0], "rank": -1000, "perms": sorted(state["everyone"])}
+                    if rid == EVERYONE_ROLE else dict(roles[rid], perms=list(roles[rid]["perms"])))
+            return {"id": rid, "action": "set", "name": base["name"], "color": base["color"], "rank": base["rank"],
+                    "perms": base["perms"], **change}
+
+        if action == "new":
+            answer = self._role_form("＋ New role", None)
+            if answer is None:
+                return
+            ranks = [r["rank"] for r in roles.values()]
+            # the owner and admins put new roles on top; others just below the lowest role (always below their own)
+            rank = (max(ranks) + 1 if ranks else 0) if self.node_id in book.moderators else \
+                int(min(ranks + [book.rank(self.node_id)]) - 1)
+            rid = secrets.token_hex(32)
+            if self._role_op(group_id, {"id": rid, "action": "set", "name": answer[0], "color": answer[1],
+                                        "rank": max(-999, min(1000, rank)), "perms": []}):
+                self.log("ok", f"🛡 Role '{answer[0]}' made — now choose what it may do.")
+                self._load_page(f"group:{group_id}:role:{rid}")
+            return
+        if action == "edit" and arg in roles:
+            answer = self._role_form(f"✏ {roles[arg]['name']}", roles[arg])
+            if answer is not None and self._role_op(group_id, full(arg, name=answer[0], color=answer[1])):
+                self._reload_current_page()
+            return
+        if action == "perm" and len(args) >= 3 and (arg in roles or arg == EVERYONE_ROLE) and args[1] in ROLE_PERM_KEYS:
+            current = set(full(arg)["perms"])
+            current = current | {args[1]} if args[2] == "on" else current - {args[1]}
+            if self._role_op(group_id, full(arg, perms=sorted(current))):
+                self._reload_current_page()
+            return
+        if action == "up" and arg in roles:
+            ranked = list(roles.values())
+            at = next(i for i, r in enumerate(ranked) if r["id"] == arg)
+            if at:
+                above = ranked[at - 1]
+                mine, theirs = roles[arg]["rank"], above["rank"]
+                if mine == theirs:
+                    self._role_op(group_id, full(arg, rank=min(1000, theirs + 1)))
+                elif self._role_op(group_id, full(arg, rank=theirs)):
+                    self._role_op(group_id, full(above["id"], rank=mine))
+            self._reload_current_page()
+            return
+        if action == "delete" and arg in roles:
+            from tkinter import messagebox as _mb
+            if _mb.askyesno("Remove role", f"Remove the role '{roles[arg]['name']}'? Its members keep only what "
+                                           "everyone may do.", parent=self) and \
+                    self._role_op(group_id, {"id": arg, "action": "delete"}):
+                self.log("sys", f"🗑 Role '{roles[arg]['name']}' removed.")
+                self._load_page(f"group:{group_id}:admin")
+            return
+        if action == "unassign" and _is_hex(arg, 64):
+            if self._role_op(group_id, {"id": EVERYONE_ROLE, "action": "assign", "who": arg}):
+                self._reload_current_page()
+            return
+        if action in ("assign", "give"):
+            mine = book.rank(self.node_id)
+            staff = self.node_id in book.moderators
+            choices = [(r["id"], r["name"]) for r in roles.values() if staff or r["rank"] < mine]
+            if action == "assign" and _is_hex(arg, 64):
+                who, rid = arg, None
+            elif action == "give" and arg in roles:
+                rid = arg
+                members = [n for n in self.groups.members(group_id) if n not in book.moderators and n != self.node_id]
+                labels = [(n, self.friends.label(n) if self.friends.get(n) else n[:12] + "…") for n in members]
+                if not labels:
+                    self.log("err", "No members to give it to yet.")
+                    return
+                who = self._pick_choice(f"Give '{roles[arg]['name']}' to…", labels)
+                if not who:
+                    return
+            else:
+                return
+            if rid is None:
+                rid = self._pick_choice("Role", [(EVERYONE_ROLE, "no role (only what everyone may do)")] + choices)
+                if not rid:
+                    return
+            if self._role_op(group_id, {"id": rid, "action": "assign", "who": who}):
+                self.log("ok", "🛡 Role changed.")
+                self._reload_current_page()
+
+    def _pick_choice(self, title: str, options: list[tuple[str, str]]) -> str:
+        """One of a few choices: buttons in the web interface; a numbered question in the classic window."""
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "choice", "title": title,
+                                    "options": [{"value": v, "label": label} for v, label in options]})
+            return str(answer) if answer in {v for v, _ in options} else ""
+        from tkinter import simpledialog as _sd
+        listing = "\n".join(f"{i + 1}. {label}" for i, (_v, label) in enumerate(options))
+        number = _sd.askinteger(title, listing + "\n\nNumber:", minvalue=1, maxvalue=len(options), parent=self)
+        return options[number - 1][0] if number else ""
+
+    def _channel_dialog(self, group_id: str, channel_id: str = "") -> None:
+        """＋ New channel / ✏ edit one: name, what it's for, who can write."""
+        group = self.groups.get(group_id)
+        if group is None:
+            return
+        state = group_chat_state(group, self.groups)
+        if not state["book"].can(self.node_id, "channels"):
+            self.log("err", "You can't make channels in this group (the owner, admins or a role with that right can).")
+            return
+        current = state["channels"].get(channel_id) if channel_id else None
+        if channel_id and current is None:
+            return
+        if not channel_id and len(state["channels"]) >= CHANNEL_MAX:
+            self.log("err", f"A group can have {CHANNEL_MAX} channels.")
+            return
+        title = f"✏ #{current['name']}" if current else f"＋ New channel in {group.name}"
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "form", "title": title, "submit": "Save" if current else "Create",
+                                    "prompt": "Channels are extra chats in this group — everyone in the group sees them.",
+                                    "fields": [{"name": "name", "label": "Name", "type": "text",
+                                                "value": current["name"] if current else ""},
+                                               {"name": "topic", "label": "What it's for (optional)", "type": "text",
+                                                "value": current["topic"] if current else ""},
+                                               {"name": "who", "label": "Who can write", "type": "select",
+                                                "value": current["who"] if current else "all",
+                                                "options": [list(c) for c in CHANNEL_WHO]
+                                                + ([["roles", "only the roles ticked below (and owner & admins)"]]
+                                                   if state["roles"] else [])}]
+                                    + ([{"name": "roles", "label": "Roles that may write", "type": "checks",
+                                         "options": [[rid, r["name"], rid in (current or {}).get("roles", [])]
+                                                     for rid, r in state["roles"].items()]}] if state["roles"] else [])})
+            if not isinstance(answer, dict):
+                return
+            name, topic, who = answer.get("name", ""), answer.get("topic", ""), answer.get("who", "all")
+            picked = [r for r in (answer.get("roles") or []) if r in state["roles"]]
+        else:
+            from tkinter import messagebox as _mb, simpledialog as _sd
+            name = _sd.askstring(title, "Name (for example trip-planning):", parent=self,
+                                 initialvalue=current["name"] if current else "")
+            if name is None:
+                return
+            topic = _sd.askstring(title, "What it's for (optional):", parent=self,
+                                  initialvalue=current["topic"] if current else "") or ""
+            who = "admins" if _mb.askyesno(title, "Only the owner and admins write here (an announcements channel)?",
+                                           parent=self) else "all"
+            picked = []
+        name, topic = clean_channel_name(name), clean_chat_text(str(topic))[:120]
+        if not name:
+            self.log("err", "Give the channel a name (letters and digits).")
+            return
+        if name == "general" or any(c["name"] == name and c["id"] != channel_id for c in state["channels"].values()):
+            self.log("err", f"There's already a #{name} in this group.")
+            return
+        new_id = channel_id or secrets.token_hex(32)
+        note = f"✏ #{name} was changed" if current else f"＃ New channel: #{name}" + (f" — {topic}" if topic else "")
+        who = who if who in ("admins", "roles") else "all"
+        if who == "roles" and not picked:
+            who = "admins"  # no role ticked: only the owner and admins
+        if self._channel_op(group_id, new_id, "set", name, topic, who, note, roles=picked):
+            self.log("ok", f"# {name} {'saved' if current else 'is ready — everyone in the group sees it'}.")
+            self._load_page(f"group:{group_id}:chat:{new_id}")
+
+    def _channel_remove(self, group_id: str, channel_id: str) -> None:
+        group = self.groups.get(group_id)
+        current = group_chat_state(group, self.groups)["channels"].get(channel_id) if group is not None else None
+        if current is None:
+            return
+        from tkinter import messagebox as _mb
+        if not _mb.askyesno("Remove channel", f"Remove #{current['name']} for everyone? Its messages disappear from "
+                                              "the group's view.", parent=self):
+            return
+        if self._channel_op(group_id, channel_id, "delete", current["name"], note=f"🗑 #{current['name']} was removed"):
+            self.log("sys", f"🗑 #{current['name']} removed.")
+            self._load_page(f"group:{group_id}:chat")
+
+    def _group_special_post(self, group_id: str, **kind: Any) -> bool:
+        """Post a poll or an event to a group chat (into the open channel)."""
+        channel = self._page_channel(group_id)
+        if not self._group_may_write(group_id, channel):
+            return False
+        group = self.groups.get(group_id)
+        if group is not None and not group_chat_state(group, self.groups)["book"].can(self.node_id, "polls"):
+            self.log("err", "Your role in this group doesn't allow polls and events.")
+            return False
+        body = encode_chat_body("", channel=channel, **kind)
         extra = decode_chat_extra(body)
         if not (extra.get("poll") or extra.get("event")):
             return False
@@ -19288,8 +21789,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                         self._notify_message(friend_id, row)
                 self.runtime.post_to_ui(self._social_changed, friend_id)
 
+    def _web_ask(self, need: dict[str, Any]) -> Any:
+        """Ask the browser a question (only while a click from the new interface runs) — see _web_context."""
+        return self._web_take(need)
+
     def _handle_chat_tool(self, segments: list[str]) -> bool:
-        """p2p://chat/{mute,unmute,export}/{friend,group}/<id> (Tk thread)."""
+        """p2p://chat/{mute,unmute,pin,unpin,export}/{friend,group}/<id> (Tk thread)."""
         action, kind, ident = segments
         if kind not in ("friend", "group") or not _is_hex(ident, 64):
             return True
@@ -19301,6 +21806,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.settings.set("muted_chats", muted[-500:])
             self.log("sys", "🔕 Muted — no sound or pop-up from this chat (unread counts still show)." if action == "mute"
                      else "🔔 Unmuted.")
+            self._reload_current_page()
+        elif action in ("pin", "unpin"):
+            pins = [c for c in self.settings.get("pinned_chats") if c != chat]
+            if action == "pin":
+                pins.append(chat)
+            self.settings.set("pinned_chats", pins[-50:])
+            self.log("sys", "📌 Pinned to the sidebar." if action == "pin" else "Unpinned from the sidebar.")
             self._reload_current_page()
         elif action == "export":
             self._export_chat(chat)
@@ -19349,8 +21861,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 return True
         elif key == "bridges" and raw in ("none", "snowflake", "obfs4", "webtunnel"):
             value = "" if raw == "none" else raw
-        elif key == "theme" and raw in ("dark", "light"):
+        elif key in LOOK_CHOICES and raw in dict(LOOK_CHOICES[key]):
             value = raw
+        elif key == "accent" and raw in LOOK_ACCENTS:
+            value = raw
+        elif key == "detail_level" and raw in ("simple", "advanced"):
+            value = raw
+        elif key == "ui_engine" and raw in ("new", "classic"):
+            value = raw
+            self.log("sys", "🪟 The window changes the next time you start ZeroNode.")
         elif key == "notify_sound" and raw in dict(NOTIFY_SOUNDS):
             value = raw
             if raw != "off":
@@ -19365,6 +21884,35 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self._apply_setting(key, value)
         except ValueError as exc:
             self.log("err", str(exc))
+        self._reload_current_page()
+        return True
+
+    def _handle_look_action(self, segments: list[str]) -> bool:
+        """p2p://look/{preset/<name>, reset, up/<entry>, hide/<entry>, show/<entry>} — Settings → Layout & look."""
+        action, arg = segments[0], (segments[1] if len(segments) > 1 else "")
+        if action == "preset":
+            preset = next((p for p in LOOK_PRESETS if p[0] == arg), None)
+            if preset is None:
+                return True
+            for key, value in preset[3].items():
+                self._apply_setting(key, value)
+            self.log("ok", f"🎨 Look: {preset[1]}.")
+        elif action == "reset":
+            for key in LOOK_KEYS + ("details_panel", "start_page", "nav_order", "nav_hidden"):
+                self._apply_setting(key, DEFAULT_SETTINGS[key])
+            self.log("ok", "🎨 Back to the default layout.")
+        elif action == "up" and arg in NAV_ARRANGEABLE:
+            order = nav_arrangement(self.settings.get("nav_order"))
+            hidden = set(self.settings.get("nav_hidden")) | (set() if self.settings.get("pinned_chats") else {"pinned"})
+            at = order.index(arg)
+            # move it above the entry before it that you actually see (skipping hidden ones and an empty "Pinned")
+            before = next((j for j in range(at - 1, -1, -1) if order[j] not in hidden), None)
+            if before is not None:
+                order.insert(before, order.pop(at))
+            self.settings.set("nav_order", order)
+        elif action in ("hide", "show") and arg in NAV_ARRANGEABLE and arg != "home":
+            hidden = [i for i in self.settings.get("nav_hidden") if i != arg] + ([arg] if action == "hide" else [])
+            self.settings.set("nav_hidden", hidden)
         self._reload_current_page()
         return True
 
@@ -19739,7 +22287,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if action == "new":
             self._page_site_new_dialog()
         elif action == "edit" and self._pagesite_id(slug):
-            PageEditor(self, slug)
+            self._edit_site_pages(slug)
         elif action == "theme" and self._pagesite_id(slug):
             menu = tk.Menu(self, tearoff=0)
             for key, (name, _css) in PAGE_THEMES.items():
@@ -19751,6 +22299,21 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return True
 
     def _page_site_new_dialog(self) -> None:
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "form", "title": "✏ A new website", "submit": "Create",
+                                    "prompt": "Only visible inside ZeroNode. Who can see it can be changed on the site's "
+                                              "page afterwards (everyone / friends / a group).",
+                                    "fields": [{"name": "name", "label": "Name", "type": "text", "value": "My site"},
+                                               {"name": "template", "label": "Start from", "type": "select", "value": "page",
+                                                "options": [[key, f"{label} ({', '.join(t for _i, t, _b in pages)})"]
+                                                            for key, (label, _theme, pages) in PAGE_TEMPLATES.items()]}]})
+            if isinstance(answer, dict):
+                title = clean_display_name(str(answer.get("name", ""))) or "My site"
+                template = str(answer.get("template")) if answer.get("template") in PAGE_TEMPLATES else "page"
+                slug = self._create_page_site(title, template)
+                self.log("ok", f"✏ '{title}' is online inside ZeroNode — now write your pages.")
+                self._load_page(f"sitepages:{slug}")
+            return
         win = tk.Toplevel(self)
         win.title("Make a website")
         win.configure(bg=COLOR_BG_PANEL, padx=18, pady=14)
@@ -19777,10 +22340,74 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.log("ok", f"✏ '{title}' is online inside ZeroNode — now write your pages.")
             self._sync_peer_tree()
             self._load_page(f"site:{slug}")
-            PageEditor(self, slug)
+            self._edit_site_pages(slug)
 
         tk.Button(win, text="Create", command=go, bg=COLOR_ACCENT_STRONG, fg="#ffffff", relief="flat",
                   padx=14).pack(anchor="e", pady=(12, 0))
+
+    def _edit_site_pages(self, slug: str) -> None:
+        """The website editor: its own window in the classic window, its "pages" page in the new interface."""
+        if getattr(self, "_web_asking", False) or PageEditor is None:
+            self._load_page(f"sitepages:{slug}")
+        else:
+            PageEditor(self, slug)
+
+    def _handle_psite_action(self, segments: list[str]) -> bool:
+        """p2p://psite/{edit,new,delete,image,theme}/<slug>[/<page>] — the website editor's actions (any interface)."""
+        from tkinter import messagebox, simpledialog
+        action = segments[0] if segments else ""
+        slug = segments[1] if len(segments) > 1 else ""
+        site_id = self._pagesite_id(slug) if slug else ""
+        if not site_id:
+            return True
+        meta = self.pagesites.meta(site_id)
+        page_id = segments[2] if len(segments) > 2 else ""
+        page = next((p for p in meta["pages"] if p["id"] == page_id), None)
+
+        def publish(note: str) -> None:
+            version = self._rebuild_page_site(slug)
+            self.log("ok", f"✔ {note} — published (version {version}); visitors see it now.")
+
+        if action == "edit" and page is not None:
+            if PostComposer is None:
+                return True
+            dialog = PostComposer(self, meta.get("title", "Site"), editing=True)
+            dialog.title(f"✏ {page['title']}")
+            dialog.set_values(title=page["title"], body=self.pagesites.page_body(site_id, page_id))
+            self.wait_window(dialog)
+            if dialog.result:
+                self.pagesites.save_page(site_id, page_id, str(dialog.result.get("body", "")).rstrip() + "\n",
+                                         str(dialog.result.get("title", "")) or page["title"])
+                publish(f"'{page['title']}' saved")
+        elif action == "new":
+            title = simpledialog.askstring("New page", "Title of the new page:", parent=self)
+            if title:
+                new_id, number, base = page_id_for(title), 2, page_id_for(title)
+                taken = {p["id"] for p in meta["pages"]}
+                while new_id in taken:
+                    new_id, number = f"{base}-{number}", number + 1
+                self.pagesites.save_page(site_id, new_id, f"# {title}\n\n", title)
+                publish(f"Page '{title}' added")
+        elif action == "delete" and page is not None and page_id != "index":
+            if messagebox.askyesno("Delete page", f"Delete '{page['title']}'?", parent=self):
+                self.pagesites.delete_page(site_id, page_id)
+                publish(f"'{page['title']}' deleted")
+        elif action == "image" and filedialog is not None:
+            path = filedialog.askopenfilename(title="Insert an image", parent=self,
+                                              filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.webp"), ("All files", "*")])
+            if path:
+                try:
+                    code = self.pagesites.add_image(site_id, Path(path))
+                except OSError as exc:
+                    self.log("err", f"Couldn't add the image: {exc}")
+                    return True
+                self._copy_to_clipboard(code)
+                self.log("ok", "🖼 Image added — its code is copied: paste it into a page where it should appear.")
+        elif action == "theme" and page_id in PAGE_THEMES:
+            self.pagesites.set_theme(site_id, page_id)
+            publish("Look changed")
+        self._reload_current_page()
+        return True
 
     def _blog_id(self, slug: str) -> str:
         return str((self.sites.get(slug) or {}).get("blog", ""))
@@ -19858,6 +22485,20 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     def _open_post_editor(self, slug: str, post_id: str = "") -> None:
         blog_id = self._blog_id(slug)
         post = next((p for p in self.blogs.meta(blog_id)["posts"] if p["id"] == post_id), None)
+        if getattr(self, "_web_asking", False):
+            answer = self._web_ask({"kind": "compose", "title": "Edit post" if post else "New post", "title_field": True,
+                                    "initial": {"title": post["title"] if post else "",
+                                                "body": self.blogs.post_body(blog_id, post_id) if post else ""},
+                                    "prompt": "Markdown: # heading · **bold** · *italic* · [link](url) · - list · > quote. "
+                                              "Images: use “🖼 Add an image” on the blog's page, then paste."})
+            if isinstance(answer, dict) and str(answer.get("title", "")).strip() and str(answer.get("body", "")).strip():
+                title, body = str(answer["title"]).strip(), str(answer["body"])
+
+                def _work_web() -> None:
+                    version = self._blog_post(slug, title, body, post_id)
+                    self._post_log("ok", f"📝 Post published (site version {version}).")
+                threading.Thread(target=_work_web, name="zeronode-blog-post", daemon=True).start()
+            return
         win = tk.Toplevel(self)
         win.title("Edit post" if post else "New post")
         win.configure(bg=COLOR_BG_PANEL)
@@ -20064,6 +22705,26 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if simpledialog.askstring("Backup with friends", "The same password again:", show="•", parent=self) != first:
             self.log("err", "The passwords didn't match — nothing was changed.")
             return
+        if getattr(self, "_web_asking", False):
+            current = set(self.settings.get("backup_holders")) | set(self.settings.get("backup_pending"))
+            answer = self._web_ask({"kind": "form", "title": "Who keeps your backup?", "submit": "Make backup",
+                                    "prompt": "Friends who keep your encrypted backup (2–3 is a good number):",
+                                    "fields": [{"name": "friends", "type": "checks", "options": [
+                                        [f["node_id"], self.friends.label(f["node_id"]),
+                                         f["node_id"] in current or len(friends) <= 3] for f in friends[:40]]}]})
+            picked = [n for n in (answer or {}).get("friends", []) if self.friends.is_friend(n)] if isinstance(answer, dict) else []
+            if picked:
+                self.log("sys", "🛟 Making your encrypted backup …")
+
+                def _work_web() -> None:
+                    try:
+                        size = self._make_friend_backup(first, picked)
+                    except (OSError, ValueError) as exc:
+                        self._post_log("err", f"🛟 Backup not made: {exc}")
+                        return
+                    self._post_log("ok", f"🛟 Backup made ({format_bytes(size)}) — sending it to {len(picked)} friend(s).")
+                threading.Thread(target=_work_web, name="zeronode-friend-backup", daemon=True).start()
+            return
         win = tk.Toplevel(self)
         win.title("Who keeps your backup?")
         win.configure(bg=COLOR_BG_PANEL, padx=18, pady=14)
@@ -20229,9 +22890,14 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if kind not in self.FOLDER_TYPES:
             return False
         fid, nid = str(message.get("fid", "")), peer.node_id
-        if not _is_hex(fid, 16) or not self.friends.is_friend(nid):
+        mine = nid in self.settings.get("my_devices")
+        if not _is_hex(fid, 16) or not (self.friends.is_friend(nid) or mine):
             return True
         item = self.folders.get(fid)
+        cloud = str(message.get("cloud", ""))
+        if kind == "folder_invite" and mine and _is_hex(cloud, 16) and fid == cloud_pair_id(cloud, nid, self.node_id):
+            self.runtime.post_to_ui(self._cloud_invited, fid, nid, cloud, str(message.get("name", "")))
+            return True
         if kind == "folder_invite" and item is None:
             self.folders.add(fid, nid, str(message.get("name", "")), "", "incoming")
             self._post_log("link", f"📁 {self.friends.label(nid)} wants to share the folder "
@@ -20253,9 +22919,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return True
 
     def _folder_lock(self, fid: str) -> asyncio.Lock:
-        lock = self._folder_locks.get(fid)
+        item = self.folders.get(fid)
+        key = "cloud:" + item["cloud"] if item and item.get("cloud") else fid  # one cloud folder: one at a time
+        lock = self._folder_locks.get(key)
         if lock is None:
-            lock = self._folder_locks[fid] = asyncio.Lock()
+            lock = self._folder_locks[key] = asyncio.Lock()
         return lock
 
     async def _folder_scan(self, fid: str) -> None:
@@ -20325,7 +22993,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                         theirs_newer = (mtime, peer.node_id < self.node_id) > (mine[1], False)
                         if not theirs_newer:
                             continue
-                        copy = folder_file_path(root, conflict_name(rel, "mine"))
+                        copy = folder_file_path(root, conflict_name(rel, self._device_name() if item.get("cloud") else "mine"))
                         if copy is not None:
                             with contextlib.suppress(OSError):
                                 os.replace(target, copy)
@@ -20343,6 +23011,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                     if status != 200 or digest.hexdigest() != sha:
                         tmp.unlink(missing_ok=True)
                         continue
+                    if item.get("cloud") and target.is_file():  # personal cloud: the version it replaces is kept 30 days
+                        keep = self._cloud_versions(item["cloud"]) / f"{rel} · {datetime.now().strftime('%Y-%m-%d %H%M%S')}"
+                        keep.parent.mkdir(parents=True, exist_ok=True)
+                        with contextlib.suppress(OSError):
+                            os.replace(target, keep)
+                            os.utime(keep, None)  # the 30 days count from now
                     os.replace(tmp, target)
                     os.utime(target, (mtime, mtime))
                     local[rel] = [size, mtime, sha]
@@ -20360,6 +23034,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 trash.parent.mkdir(parents=True, exist_ok=True)
                 with contextlib.suppress(OSError):
                     os.replace(target, trash)
+                    if item.get("cloud"):
+                        os.utime(trash, None)  # in the sync bin for 30 days from now
                     local.pop(rel, None)
                     base.pop(rel, None)
                     item["deleted"][rel] = when
@@ -20367,7 +23043,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             item["synced"] = time.time()
             self.folders.save()
             if changed:
-                self._post_log("ok", f"📁 '{item['name']}' synced with {self.friends.label(item['friend'])}.")
+                self._post_log("ok", f"{'☁' if item.get('cloud') else '📁'} '{item['name']}' synced with "
+                                     f"{self._peer_label(item['friend'])}.")
                 await self._folder_scan(fid)
             self._folder_send(fid, force=changed)
         self.runtime.post_to_ui(self._social_changed, item["friend"])
@@ -20383,6 +23060,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._send_site_body(reply, target, offset, "application/octet-stream", normalize_site_path(rel) or rel, 0)
 
     def _folders_tick(self) -> None:
+        if time.monotonic() - getattr(self, "_cloud_cleaned", -1e9) > 3600:  # old versions / sync bin: 30 days
+            self._cloud_cleaned = time.monotonic()
+            self.runtime.submit(asyncio.to_thread(self._cloud_cleanup))
         for fid, item in self.folders.all():
             peer = self.peers.get(item["friend"])
             if item["state"] == "active" and item["path"] and peer is not None and peer.state == "authenticated":
@@ -20390,7 +23070,156 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             elif item["state"] == "invited" and peer is not None and time.monotonic() - self._folder_sent.get(
                     fid + ":inv", ("", -1e9))[1] > 300:
                 self._folder_sent[fid + ":inv"] = ("", time.monotonic())
-                self.session.send_to_peer(peer, {"type": "folder_invite", "fid": fid, "name": item["name"]})
+                self.session.send_to_peer(peer, {"type": "folder_invite", "fid": fid, "name": item["name"],
+                                                 **({"cloud": item["cloud"]} if item.get("cloud") else {})})
+
+    # -- personal cloud: folders kept the same on all your linked devices --------------------------------------
+    def _peer_label(self, nid: str) -> str:
+        device = self.settings.get("my_devices").get(nid)
+        return (device.get("name") or "your other device") if device else self.friends.label(nid)
+
+    def _cloud_versions(self, cloud: str) -> Path:
+        return ZERONODE_HOME / "cloud-versions" / cloud
+
+    def _cloud_items(self, cloud: str) -> list[tuple[str, dict[str, Any]]]:
+        return [(fid, item) for fid, item in self.folders.all() if item.get("cloud") == cloud]
+
+    def _cloud_ensure(self, cloud: str, name: str, path: str) -> int:
+        """Pair this cloud folder with every linked device that doesn't have it yet (they accept by themselves)."""
+        invited = 0
+        for nid in self.settings.get("my_devices"):
+            fid = cloud_pair_id(cloud, self.node_id, nid)
+            if self.folders.get(fid) is not None:
+                continue
+            self.folders.add(fid, nid, name, path, "invited", cloud)
+            self._folder_sent[fid + ":inv"] = ("", time.monotonic())
+            peer = self.peers.get(nid)
+            if peer is not None and peer.state == "authenticated":
+                self.session.send_to_peer(peer, {"type": "folder_invite", "fid": fid, "name": name, "cloud": cloud})
+            invited += 1
+        return invited
+
+    def _cloud_add(self, path: Path) -> Optional[str]:
+        if not self.settings.get("my_devices"):
+            self.log("err", "Link your other device first (Settings → You & your devices) — the cloud syncs between them.")
+            return None
+        cloud = secrets.token_hex(8)
+        count = self._cloud_ensure(cloud, path.name, str(path))
+        self.log("ok", f"☁ '{path.name}' is in your personal cloud — {count} device(s) get it as soon as they're online.")
+        return cloud
+
+    def _cloud_invited(self, fid: str, device: str, cloud: str, name: str) -> None:
+        """One of your own linked devices shares a cloud folder: take it (same place as the other copies, if any)."""
+        item = self.folders.get(fid)
+        peer = self.peers.get(device)
+        if item is not None:
+            if item["state"] == "invited":  # both sides invited each other: that's agreement
+                item["state"] = "active"
+                self.folders.save()
+            if peer is not None:
+                self.session.send_to_peer(peer, {"type": "folder_accept", "fid": fid})
+            self.runtime.submit(self._folder_sync(fid, force=True))
+            return
+        others = self._cloud_items(cloud)
+        if others:
+            path = Path(others[0][1]["path"])
+        else:
+            # the desktop app: in your home folder; a home server (or a test node): in ZeroNode's own folder
+            base = ZERONODE_HOME / "cloud" if getattr(self, "headless", False) and not getattr(self, "desktop_ui", False) \
+                else Path.home() / "ZeroNode Cloud"
+            clean = re.sub(r"[^\w .()-]+", "_", clean_display_name(name) or "Cloud folder").strip(" .") or "Cloud folder"
+            path, n = base / clean, 2
+            while path.exists() and any(path.iterdir()):
+                path, n = base / f"{clean} ({n})", n + 1
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.log("err", f"☁ Couldn't make the cloud folder {path}: {exc}")
+            return
+        self.folders.add(fid, device, name or path.name, str(path), "active", cloud)
+        if peer is not None:
+            self.session.send_to_peer(peer, {"type": "folder_accept", "fid": fid})
+        self.runtime.submit(self._folder_sync(fid, force=True))
+        self._cloud_ensure(cloud, name or path.name, str(path))  # and with your other devices
+        if not others:
+            self.log("ok", f"☁ {self._peer_label(device)} added '{name}' to your personal cloud — it's kept in {path}.")
+        self._reload_current_page()
+
+    def _cloud_stop(self, cloud: str) -> None:
+        """Stop syncing this folder (on this device; the files stay where they are)."""
+        for fid, item in self._cloud_items(cloud):
+            peer = self.peers.get(item["friend"])
+            if peer is not None and peer.state == "authenticated":
+                self.session.send_to_peer(peer, {"type": "folder_decline", "fid": fid})
+            self.folders.remove(fid)
+
+    def _cloud_cleanup(self) -> None:
+        """Old versions and the sync bin: kept 30 days, then removed."""
+        cutoff = time.time() - CLOUD_KEEP_S
+        bins = [ZERONODE_HOME / "cloud-versions"] + [self.folders.trash(fid) for fid, item in self.folders.all()
+                                                       if item.get("cloud")]  # (friends' folders keep their bin)
+        for base in bins:
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*"), reverse=True):
+                with contextlib.suppress(OSError):
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                    elif path.is_dir() and not any(path.iterdir()):
+                        path.rmdir()
+
+    def _handle_cloud_action(self, segments: list[str]) -> bool:
+        """p2p://cloud/{add, stop/<cloud>, use/<cloud>/<conflict copy>, keep/<cloud>/<conflict copy>, open/<cloud>,
+        versions/<cloud>, bin/<cloud>}"""
+        action, cloud = segments[0], (segments[1] if len(segments) > 1 else "")
+        items = self._cloud_items(cloud) if _is_hex(cloud, 16) else []
+        if action == "add":
+            from tkinter import filedialog as _fd
+            folder = _fd.askdirectory(title="Which folder should be the same on all your devices?", parent=self)
+            if folder and Path(folder).is_dir():
+                self._cloud_add(Path(folder))
+        elif not items:
+            return True
+        elif action == "stop":
+            self._cloud_stop(cloud)
+            self.log("sys", f"☁ '{items[0][1]['name']}' isn't synced on this device anymore (the files stay in "
+                            f"{items[0][1]['path']}).")
+        elif action == "open":
+            self._open_path(items[0][1]["path"])
+        elif action == "versions":
+            self._cloud_versions(cloud).mkdir(parents=True, exist_ok=True)
+            self._open_path(str(self._cloud_versions(cloud)))
+        elif action == "bin":
+            folder = self.folders.trash(items[0][0])
+            folder.mkdir(parents=True, exist_ok=True)
+            self._open_path(str(folder))
+        elif action in ("use", "keep") and len(segments) > 2:
+            root = Path(items[0][1]["path"])
+            copy = folder_file_path(root, segments[2])
+            m = re.fullmatch(r"(.*) \(conflict [^()]* \d{4}-\d\d-\d\d \d{4}\)(\.[^/]*)?", segments[2])
+            original = folder_file_path(root, m.group(1) + (m.group(2) or "")) if m else None
+            if copy is None or original is None or not copy.is_file():
+                return True
+            if action == "use":  # this version wins: it becomes the file (and syncs to your devices)
+                with contextlib.suppress(OSError):
+                    if original.is_file():
+                        keep = self._cloud_versions(cloud) / f"{original.relative_to(root).as_posix()} · replaced"
+                        keep.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(original, keep)
+                        os.utime(keep, None)
+                    os.replace(copy, original)
+                    os.utime(original, None)
+                self.log("ok", f"☁ Using that version of {original.name} — your other devices get it too.")
+            else:  # keep both: the copy simply stays, as an ordinary file
+                kept = folder_file_path(root, f"{m.group(1)} (other version){m.group(2) or ''}")
+                with contextlib.suppress(OSError):
+                    if kept is not None:
+                        os.replace(copy, kept)
+                self.log("ok", "☁ Kept both versions.")
+            for fid, _item in items:
+                self.runtime.submit(self._folder_sync(fid, force=True))
+        self._reload_current_page()
+        return True
 
     def _share_folder(self, friend_id: str, path: Path, name: str = "") -> str:
         fid = secrets.token_hex(8)
@@ -20811,6 +23640,27 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if group is None or group.owner != self.node_id:
             self.log("err", "Only the group's owner can make limited invite links.")
             return
+        if getattr(self, "_web_asking", False):
+            hours_map = {"1": 1, "24": 24, "168": 168, "720": 720, "0": 0}
+            answer = self._web_ask({"kind": "form", "title": f"🎟 Invite link for '{group.name}'", "submit": "Make link",
+                                    "prompt": "The link doesn't contain the group's key: your ZeroNode checks it and lets "
+                                              "the person in, so you need to be online when it's used.",
+                                    "fields": [
+                                        {"name": "hours", "label": "Valid for", "type": "select", "value": "24",
+                                         "options": [["1", "1 hour"], ["24", "24 hours"], ["168", "7 days"],
+                                                     ["720", "30 days"], ["0", "never expires"]]},
+                                        {"name": "uses", "label": "Can be used by", "type": "select", "value": "1",
+                                         "options": [["1", "1 person"], ["5", "5 people"], ["25", "25 people"],
+                                                     ["0", "no limit"]]}]})
+            if isinstance(answer, dict):
+                link = self._make_ticket(group_id, hours_map.get(str(answer.get("hours")), 24),
+                                         int(answer.get("uses") or 0) if str(answer.get("uses")).isdigit() else 1)
+                if link:
+                    self._copy_to_clipboard(link)
+                    self.log("ok", "🎟 Limited invite link copied — send it privately.")
+                else:
+                    self.log("err", "Couldn't make the link — is Tor ready (your address is part of it)?")
+            return
         win = tk.Toplevel(self)
         win.title("Limited invite link")
         win.configure(bg=COLOR_BG_PANEL, padx=18, pady=14)
@@ -21010,7 +23860,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _desktop_notify(self, title: str, body: str) -> None:
         """Best effort, never through the network: notify-send / osascript / PowerShell toast."""
-        if getattr(self, "headless", False):
+        if getattr(self, "headless", False) and not getattr(self, "desktop_ui", False):
             return  # test nodes never pop up notifications
         if quiet_hours_active(self.settings.get("quiet_hours")):
             return  # quiet hours: nothing pops up (unread counts still show)
@@ -21222,7 +24072,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _play_sound(self, kind: str) -> None:
         """Play a notification sound without blocking (at most one every 2 s); the system bell if nothing can play it."""
-        if getattr(self, "headless", False) or time.monotonic() - getattr(self, "_sound_at", -10.0) < 2.0:
+        if (getattr(self, "headless", False) and not getattr(self, "desktop_ui", False)) \
+                or time.monotonic() - getattr(self, "_sound_at", -10.0) < 2.0:
             return
         self._sound_at = time.monotonic()
 
@@ -21458,6 +24309,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         tool("📎", lambda: self._composer_attach(image_only=False), "Send a file")
         self._voice_button = tool("🎤", self._composer_voice, "Record a voice message (click again to send)")
         tool("🏷", self._sticker_picker, "Stickers — your own packs (add images, or save stickers friends send)")
+        tool("⏱", self._composer_send_later, "Send later — this ZeroNode sends it at the time you pick")
         send = tk.Button(box, text=tr("Send ➤"), command=self._composer_send, bg=COLOR_ACCENT_STRONG, fg="#ffffff",
                          activebackground=COLOR_ACCENT_CYAN, activeforeground="#ffffff", relief="flat", bd=0,
                          highlightthickness=0, font=(self.ui_font, 10, "bold"), cursor="hand2", padx=14, pady=4)
@@ -21514,10 +24366,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         iid = self._current_iid or ""
         if iid.startswith("friend:") and self.friends.is_friend(iid[len("friend:"):]):
             return "friend", iid[len("friend:"):]
-        parts = iid.split(":")
-        if len(parts) == 3 and parts[0] == "group" and parts[2] == "chat" and self.groups.get(parts[1]) is not None:
-            return "group", parts[1]
+        page = group_chat_page(iid)
+        if page is not None and self.groups.get(page[0]) is not None:
+            return "group", page[0]
         return None
+
+    def _page_channel(self, group_id: str) -> str:
+        """The channel of the group chat that's open (#general = "")."""
+        page = group_chat_page(getattr(self, "_current_iid", "") or "")
+        return page[1] if page is not None and page[0] == group_id else ""
 
     def _sync_composer(self) -> None:
         """Show the input bar on chat pages only (called after every page load)."""
@@ -21620,12 +24477,34 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self._composer_reset()
             self._reload_current_page()
 
-    def _group_may_write(self, group_id: str) -> bool:
-        """Announcement-only / slow mode: say so instead of sending a message nobody would see."""
+    def _composer_send_later(self) -> None:
+        target = self._composer_target()
+        text = clean_chat_text(self._composer_value())
+        if target is None or not text:
+            self.log("err", "Type the message first, then ⏱ to send it later.")
+            return
+        when = self._ask_when("⏱ Send later")
+        channel = self._page_channel(target[1]) if target[0] == "group" else ""
+        if when is not None and self._schedule_message(target[0], target[1], channel, text, when):
+            self._composer_reset()
+            self._reload_current_page()
+
+    def _group_may_write(self, group_id: str, channel: str = "") -> bool:
+        """Announcement-only / slow mode / an admins-only channel: say so instead of sending a message nobody would see."""
         group, log = self.groups.get(group_id), self.groups.log(group_id)
         if group is None:
             return False
         state = group_chat_state(group, self.groups)
+        info = state["channels"].get(channel) if channel else None
+        if channel and info is None:
+            self.log("err", "That channel doesn't exist anymore.")
+            return False
+        if not channel_may_write(state, channel, self.node_id):
+            self.log("err", f"📢 You can't write in #{info['name'] if info else 'general'} — "
+                     + ("only some roles can." if info and info["who"] == "roles" else
+                        "only the owner and admins can." if info and info["who"] == "admins" else
+                        "your role doesn't allow sending messages here."))
+            return False
         last: Optional[float] = None
         for post in (log.posts("chat") if log else []):  # my last message that others actually see (same rule)
             if post.author == self.node_id and "op" not in decode_chat_extra(post.text) \
@@ -21642,19 +24521,22 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self.log("err", f"🐢 Slow mode: you can write again in {_duration(wait_s)}.")
         return False
 
-    def _send_chat(self, kind: str, ident: str, text: str) -> bool:
-        """Send a chat message to a group ('group', group id) or a friend ('friend', node id)."""
+    def _send_chat(self, kind: str, ident: str, text: str, channel: Optional[str] = None) -> bool:
+        """Send a chat message to a group ('group', group id — into *channel*, by default the open one) or a friend
+        ('friend', node id)."""
         text = clean_chat_text(text)
         if not text:
             return False
         if kind == "group":
-            if not self._group_may_write(ident):
+            channel = self._page_channel(ident) if channel is None else channel
+            if not self._group_may_write(ident, channel):
                 return False
             reply = None
             if self._reply_to is not None and self._reply_to[0] == f"group:{ident}":
                 reply = {"id": self._reply_to[1], "text": self._reply_to[2]}
                 self._reply_to = None
-            envelope = self.groups.make_post(self.identity, ident, "chat", encode_chat_body(text, reply=reply))
+            envelope = self.groups.make_post(self.identity, ident, "chat",
+                                             encode_chat_body(text, reply=reply, channel=channel))
             if envelope is None:
                 self.log("err", "Could not post to this group.")
                 return False
@@ -21702,6 +24584,33 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     def _sticker_picker(self) -> None:
         target = self._composer_target()
         if target is None:
+            return
+        if getattr(self, "_web_asking", False):
+            packs = self._sticker_packs()
+            allowed: dict[str, Path] = {}
+            options = []
+            for name, files in packs.items():
+                for path in files[:80]:
+                    png = make_thumbnail_png(path, (96, 96))
+                    if png is None:
+                        continue
+                    allowed[str(path)] = path
+                    options.append({"value": str(path), "label": name,
+                                    "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii")})
+            options.append({"value": "__add", "label": "＋ Add images as stickers…"})
+            choice = self._web_ask({"kind": "choice", "title": "Stickers", "grid": True, "options": options,
+                                    "prompt": "" if packs else "No stickers yet. Add your own images, or click “🏷 save "
+                                                               "as sticker” under an image a friend sent."})
+            if choice == "__add" and filedialog is not None:
+                files = filedialog.askopenfilenames(title="Add images as stickers", parent=self)
+                if files:
+                    from tkinter import simpledialog
+                    pack = simpledialog.askstring("Sticker pack", "Add them to which pack?", initialvalue="My stickers",
+                                                  parent=self)
+                    if pack:
+                        self.log("ok", f"🏷 {self._add_stickers(pack, [Path(f) for f in files])} sticker(s) added to '{pack}'.")
+            elif choice in allowed:  # (only a sticker that was offered — never any other file)
+                self._send_chat_file(target[0], target[1], allowed[choice], "")
             return
         win = tk.Toplevel(self)
         win.title("Stickers")
@@ -21780,9 +24689,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._composer_reset()
         self._send_chat_file(target[0], target[1], Path(path), caption)
 
-    def _send_chat_file(self, kind: str, ident: str, path: Path, caption: str = "") -> None:
-        """Send a file/image into a group chat or to one friend (prepared in a worker thread)."""
-        if kind == "group" and not self._group_may_write(ident):
+    def _send_chat_file(self, kind: str, ident: str, path: Path, caption: str = "", channel: Optional[str] = None) -> None:
+        """Send a file/image into a group chat (the open channel unless *channel* is given) or to one friend (prepared
+        in a worker thread)."""
+        channel = (self._page_channel(ident) if channel is None else channel) if kind == "group" else ""
+        if kind == "group" and not self._group_may_write(ident, channel):
+            return
+        group = self.groups.get(ident) if kind == "group" else None
+        if group is not None and not group_chat_state(group, self.groups)["book"].can(self.node_id, "files"):
+            self.log("err", "Your role in this group doesn't allow sharing files in the chat.")
             return
         def _work(item: SharedContent) -> None:  # on the sharing thread, once the file is ready
             attach = {"content_id": item.content_id, "name": item.name, "size": item.size}
@@ -21794,16 +24709,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                         thumb.write_bytes(png)
                         os.chmod(thumb, 0o600)
             self.runtime.post_to_ui(self._composer_attach_done, kind, ident, attach, caption, str(item.path or ""),
-                                    item.report)
+                                    item.report, channel)
 
         self._queue_share(Path(path), group_id=ident if kind == "group" else None,
                           private_to=ident if kind != "group" else "", on_done=_work, chat=True)
 
     def _composer_attach_done(self, kind: str, ident: str, attach: dict[str, Any], caption: str, local_path: str,
-                              report: Optional[dict[str, Any]] = None) -> None:
+                              report: Optional[dict[str, Any]] = None, channel: str = "") -> None:
         self._log_scrub_report(report)
         if kind == "group":
-            envelope = self.groups.make_post(self.identity, ident, "chat", encode_chat_body(caption, attach))
+            envelope = self.groups.make_post(self.identity, ident, "chat", encode_chat_body(caption, attach, channel=channel))
             if envelope is not None:
                 self.runtime.submit(self._gossip_post_task(ident, envelope))
                 self._announce_group(ident)
@@ -22734,6 +25649,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if token != self._site_token or not self._current_iid.startswith("zsite:") or self.web_frame is None:
             return
         self._site_view, self._site_virtual = (host, slug), True
+        html = self._guestbook_html(host, slug, comments, note, page)
+        self.web_frame.load_html(insert_chat_images(html, set()), base_url=site_url(host, slug, ".guestbook"))
+
+    def _guestbook_html(self, host: str, slug: str, comments: list[dict[str, Any]], note: str, page: str = "") -> str:
         rows = "".join(
             f'<div class="card"><b>{html_escape(clean_display_name(c.get("name", "")) or "visitor")}</b> '
             f'<span class="muted">{html_escape(str(c.get("by", ""))[:8])} · '
@@ -22749,7 +25668,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         html = sanitize_viewer_html(_html_page("💬 Comments" if page else "💬 Guestbook", body))
         if self._privacy_masked():
             html = mask_private_html(html)[0]
-        self.web_frame.load_html(insert_chat_images(html, set()), base_url=site_url(host, slug, ".guestbook"))
+        return html
 
     def _handle_guestbook_action(self, segments: list[str]) -> bool:
         if len(segments) < 3 or segments[0] != "write" or not _is_hex(segments[1], 64):
@@ -22891,6 +25810,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _ask_site_visibility(self, what: str = "site") -> Optional[str]:
         """Who can see it: everyone on ZeroNode, your friends, or the members of one of your private groups."""
+        if getattr(self, "_web_asking", False):
+            options = [{"value": "everyone", "label": "🌐 Everyone on ZeroNode"},
+                       {"value": "friends", "label": "👥 Only my friends"}]
+            options += [{"value": f"group:{g.group_id}", "label": f"🔒 Members of '{g.name}'"}
+                        for g in sorted(self.groups.all(), key=lambda g: g.name)]
+            return self._web_ask({"kind": "choice", "title": "Who can see it?", "options": options,
+                                  "prompt": f"Who can see this {what}? (It exists only inside ZeroNode either way.)"})
         win = tk.Toplevel(self)
         win.title("Who can see it?")
         win.configure(bg=COLOR_BG_PANEL, padx=20, pady=16)
@@ -23292,7 +26218,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if seen_map is None:
             seen_map = self._activity_seen = {}
         since = seen_map.get(group_id, getattr(self, "_started_wall", 0.0))
-        moderators = {group.owner} | set(group.admins)
+        book = group_chat_state(group, self.groups)["book"]
         name, me = self.friends.profile_name or "", self.node_id
         found: list[dict[str, Any]] = []
         newest = since
@@ -23308,7 +26234,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 text = decode_chat_body(post.text)[0]
             else:
                 text = post.text
-            why = "mention" if mentions_me(text, name, me, allow_everyone=post.author in moderators) else ""
+            why = "mention" if mentions_me(text, name, me, allow_everyone=book.can(post.author, "mention_all", post.ts)) else ""
             topic = ""
             if post.kind == "forum":
                 parent = log.submission(post.parent) if post.parent else None
@@ -23356,6 +26282,23 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         candidates = [a for a in group.admins if a != self.node_id] + [
             m for m in sorted(group.members) if m != self.node_id and m not in group.admins and m not in group.banned]
         online = {p.node_id for p in self.discovery.group_peers(group_id)}
+        if getattr(self, "_web_asking", False):
+            default = self._successor(group)
+            options = [{"value": node, "label": f"👑 {self.friends.label(node) if self.friends.get(node) else node[:12] + '…'}",
+                        "hint": ("admin" if node in group.admins else "member") + (" · online" if node in online else "")}
+                       for node in candidates[:12]]
+            options.append({"value": default or "-", "label": "Leave without choosing",
+                            "hint": ((self.friends.label(default) if self.friends.get(default) else default[:12])
+                                     + " (the longest-serving admin) takes over") if default else
+                            "the group continues without an owner"})
+            target = self._web_ask({"kind": "choice", "title": f"Leave '{group.name}'", "options": options,
+                                    "prompt": "You own this group. Who should take over? (They get the owner's rights: "
+                                              "rule, invite link, key, approving join requests.)"
+                                              + ("" if online else " ⚠ No other member is online right now: better to "
+                                                                    "leave while a member is connected.")})
+            if target is not None:
+                self._owner_leave(group_id, "" if target == "-" else target)
+            return
         win = tk.Toplevel(self)
         win.title(f"Leave '{group.name}'")
         win.configure(bg=COLOR_BG_PANEL, padx=20, pady=16)
@@ -23505,8 +26448,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self._share_group_link(group_id)
             self._reload_current_page()
             return
-        if not self.groups.can_manage(group_id, me):
-            self.log("err", "Only the owner or an admin can manage members.")
+        if not self.groups.can_manage(group_id, me) and not role_may_govern(group, self.groups, me, action, target):
+            self.log("err", "You can't do that in this group (the owner, admins or a role with that right can).")
             return
         if not target:
             self.log("err", "No target node specified.")
@@ -23782,6 +26725,47 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 states.setdefault(record.content_id, "active")
         return states
 
+    def _preview_cache(self) -> dict[str, dict[str, Any]]:
+        if not hasattr(self, "_previews"):
+            self._previews: dict[str, dict[str, Any]] = {}
+        return self._previews
+
+    def _want_preview(self, url: str, forced: bool = False) -> None:
+        """Make a link preview in the background (the page redraws by itself when it's ready)."""
+        cache = self._preview_cache()
+        if url in cache and not (forced and cache[url].get("error")):
+            return
+        web = url.lower().startswith("https://")
+        if web and not (forced or self.settings.get("web_previews")):
+            return
+        if len(cache) > 400:  # memory only, and small
+            for old in sorted(cache, key=lambda k: cache[k].get("at", 0))[:100]:
+                cache.pop(old, None)
+        cache[url] = {"busy": True, "at": time.time()}
+        self.runtime.submit(self._fetch_preview(url, web))
+
+    async def _fetch_preview(self, url: str, web: bool) -> None:
+        entry: dict[str, Any]
+        try:
+            if web:
+                if not self.stats.tor_available:
+                    raise RuntimeError("Tor isn't connected")
+                status, data = await tor_https_get(self.tor, url, max_bytes=WEB_PREVIEW_MAX_BYTES, timeout=30.0,
+                                                   isolation_key="zn-preview-" + secrets.token_hex(8),
+                                                   user_agent=WEB_PREVIEW_USER_AGENT, truncate=True,
+                                                   headers={"Accept": "text/html"})
+            else:
+                host, slug, path = parse_site_url(url) or ("", "", "")
+                status, ctype, data, _served = await self._site_fetch(host, slug, path, max_bytes=WEB_PREVIEW_MAX_BYTES,
+                                                                      timeout=40.0)
+                if status == 200 and not ctype.startswith("text/html"):
+                    data = b""
+            entry = parse_preview_html(data) if status == 200 else {"error": f"the page answered {status}"}
+        except Exception as exc:  # noqa: BLE001 - shown on the card
+            entry = {"error": str(exc)[:80] or type(exc).__name__}
+        entry["at"] = time.time()
+        self._preview_cache()[url] = entry
+
     def _page_context(self) -> dict[str, Any]:
         now = time.monotonic()
         connected = {p.node_id for p in self.peers.all() if p.state == "authenticated"}
@@ -23793,15 +26777,21 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         onion_now = self.tor.onion_address or ""
         return {
             "sites": self.sites.list(),
+            "pagesites": self.pagesites,
             "site_status": {slug: {"hits": hits} for slug, hits in self._site_hits.items()},
             "site_visits": {s["slug"]: self.site_visits.summary(s["slug"]) for s in self.sites.list()},
             "remote_sites": self._remote_site_rows(),
+            "previews": self._preview_cache(), "web_previews": bool(self.settings.get("web_previews")),
+            "want_preview": self._want_preview, "content_path": self._content_path,
             "seeding": {"enabled": self.site_seeds.enabled, "copies": len(self.site_seeds.copies()),
                         "bytes": self.site_seeds.total_bytes()},
             "contact": contact_link(onion_now, TOR_VIRTUAL_PORT, self.friends.profile_name) if onion_now else "",
+            "update_pending": str((getattr(self, "_pending_release", None) or {}).get("tag_name", "")).lstrip("v"),
+            "update_restart": getattr(self, "_restart_version", ""),
             "device_name": self._device_name(),
             "downloads_dir": str(DOWNLOADS_DIR),
             "web_urls": self._web_urls(),
+            "detail": "advanced" if self.settings.get("detail_level") == "advanced" else "simple",
             "server_mode": isinstance(self, ServerNode),
             "web_fingerprint": getattr(self, "_web_fingerprint", ""),
             "device_code": (self._device_code[0] if getattr(self, "_device_code", None)
@@ -23813,6 +26803,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             "settings": self.settings,
             "vault_enabled": vault_enabled(ZERONODE_HOME),
             "usage": self.usage.snapshot() if self._current_iid == "settings_usage" else ({}, {}),
+            "usage_today": {cat: (round(v[0], -6), round(v[1], -6))  # (rounded to MB: Home isn't redrawn for every packet)
+                            for cat, v in self.usage.snapshot()[0].get(datetime.now().strftime("%Y-%m-%d"), {}).items()},
             "site_hits": self._site_search(self._current_iid[len("search:"):]) if self._current_iid.startswith("search:") else [],
             "directory_hits": self.directory.search(self._current_iid[len("search:"):]) if self._current_iid.startswith("search:") else [],
             "directory_cards": self.directory.cards(1000) if self._current_iid == "directory" else [],
@@ -23847,6 +26839,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             "peers": self.peers.all(),
             "transfers": self.transfers.transfers(),
             "shared": self.store.all(),
+            "group_shared": [(g.group_id, g.name, item) for g in self.groups.all()
+                             for item in self.store.all_group(g.group_id)][:500],
             "swarm_content": self.discovery.index.known(),
             "peer_content": self._peer_content,
             "version": __version__,
@@ -23958,7 +26952,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             if self.friends.purge_expired() or seen:  # the sidebar's "(1)" and the window title go away
                 self.after_idle(self._refresh_friend_tree)
                 self.after_idle(self._update_title_unread)
-        elif iid.startswith("group:") and iid.endswith(":chat"):
+        elif group_chat_page(iid) is not None:
             self._autofetch_group_media(iid.split(":")[1])
         if iid == "sites":
             self._request_site_lists()
@@ -24138,12 +27132,54 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return self._handle_gchat_action(segments)
         if action == "set" and segments:
             return self._handle_set_action(segments)
+        if action == "look" and segments:
+            return self._handle_look_action(segments)
+        if action == "cloud" and segments:
+            return self._handle_cloud_action(segments)
+        if action == "drop" and segments:
+            return self._handle_drop_action(segments)
+        if action == "watch" and segments:
+            return self._handle_watch_action(segments)
+        if action == "sched" and segments:
+            return self._handle_sched_action(segments)
+        if action == "remind" and segments:
+            return self._handle_remind_action(segments)
+        if action == "preview" and segments:
+            url = unquote("/".join(segments))
+            if url.lower().startswith("https://"):
+                self._want_preview(url, forced=True)
+                self.log("sys", "🧅 Getting a preview through Tor (a circuit of its own; text only)…")
+                self._reload_current_page()
+            return True
         if action == "chat" and len(segments) == 3:
             return self._handle_chat_tool(segments)
+        if action == "psite" and segments:
+            return self._handle_psite_action(segments)
+        if action == "composer" and segments and segments[0] == "stickers":
+            self._sticker_picker()
+            return True
         if action == "device" and segments:
             return self._handle_device_action(segments)
         if action == "downloads":
             return self._handle_downloads_action(segments)
+        if action == "legal" and segments:
+            if segments[0] == "accept":
+                self.settings.set("legal_accepted", LEGAL_VERSION)
+                self.log("ok", "Thanks — welcome to ZeroNode.")
+                self._load_page(HOME_PAGE)
+            elif segments[0] == "decline":
+                self.log("sys", "You didn't agree — ZeroNode is closing.")
+                quit_fn = getattr(self, "_desktop_quit", None)
+                (quit_fn or self._on_close)()
+            return True
+        if action == "appupdate" and segments:
+            release = getattr(self, "_pending_release", None)
+            if segments[0] == "install" and release is not None:
+                self._prompt_update(release, True)
+            elif segments[0] == "restart" and getattr(self, "_restart_target", None) is not None:
+                self._restart_into(self._restart_target)
+            self._reload_current_page()
+            return True
         if action == "web":
             return self._handle_web_action(segments)
         if action == "vault" and segments:
@@ -24545,6 +27581,18 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return True
         if sub in ("notes", "tasks"):
             self._load_page(f"group:{gid}:{sub}")
+            return True
+        if sub == "role" and len(segments) >= 3:
+            self._handle_role_action(gid, segments[2], segments[3:])
+            return True
+        if sub == "channel" and len(segments) >= 3:
+            target = segments[3] if len(segments) >= 4 and _is_hex(segments[3], 64) else ""
+            if segments[2] == "new":
+                self._channel_dialog(gid)
+            elif segments[2] == "edit" and target:
+                self._channel_dialog(gid, target)
+            elif segments[2] == "delete" and target:
+                self._channel_remove(gid, target)
             return True
         if sub.startswith(("note_", "task_")):
             self._handle_board_action(group, sub, segments[2:])
@@ -25082,6 +28130,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         control_pw = os.environ.get("ZERONODE_TOR_CONTROL_PASSWORD", "") or getattr(self.args, "tor_control_password", "") or ""
         onion = await self.tor.add_onion(self._tcp_listen_port, control_password=control_pw)
         if onion:
+            self.runtime.post_to_ui(self._drops_republish)  # a new control session: the drop links' services too
             self._publish_cards_soon()  # cards carry our address
             self.discovery.onion_address = onion
             self._refresh_transport_state()
@@ -25480,13 +28529,32 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return [f"http://127.0.0.1:{port}"]
         return [f"https://{address}:{port}" for address in lan_addresses()] or [f"https://<this computer>:{port}"]
 
+    def _start_traffic_sampler(self) -> None:
+        """Every 2 s: how much went in and out (the traffic meter's last 10 minutes). Started once."""
+        if getattr(self, "_traffic_hist", None) is not None:
+            return
+        import collections
+        self._traffic_hist: Any = collections.deque(maxlen=300)
+
+        def _run() -> None:
+            last = self.stats.totals()
+            last_at = time.monotonic()
+            while not getattr(self, "_closing", False):
+                time.sleep(2.0)
+                now, at = self.stats.totals(), time.monotonic()
+                span = max(at - last_at, 0.5)
+                self._traffic_hist.append((round((now[0] - last[0]) / span), round((now[1] - last[1]) / span)))
+                last, last_at = now, at
+        threading.Thread(target=_run, name="zeronode-traffic", daemon=True).start()
+
     def _web_start(self) -> None:
         """Start (or restart) the web interface as the settings say (any thread)."""
+        self._start_traffic_sampler()
         self._web_stop()
         if not self.settings.get("web_ui"):
             return
         if not self.settings.get("web_password"):
-            self._post_log("err", "Web interface: set its password first (Settings → Appearance & system).")
+            self._post_log("err", "Web interface: set its password first (Settings → Web interface).")
             return
         lan = self.settings.get("web_bind") == "lan"
         tls = None
@@ -25508,7 +28576,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             await server.start()
         except OSError as exc:
             self._post_log("err", f"Web interface: can't use port {server.port} ({exc.strerror or exc}) — change the "
-                                  "port in Settings → Appearance & system.")
+                                  "port in Settings → Web interface.")
             server.server = None
             return
         self._post_log("ok", "🌐 Web interface running: " + " · ".join(self._web_urls())
@@ -25562,6 +28630,23 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.after(600, self._reload_current_page)
         return True
 
+    def _web_conversations(self) -> list[dict[str, Any]]:
+        """The Chats column of the new interface: your private conversations, newest first (UI thread)."""
+        online = self._visible_online()
+        muted = set(self.settings.get("muted_chats"))
+        out = []
+        for friend in self.friends.all("friend"):
+            nid = friend["node_id"]
+            msgs = self.friends.messages(nid)
+            last = msgs[-1] if msgs else {}
+            name = self.friends.label(nid)
+            out.append({"iid": f"friend:{nid}", "name": name, "kind": "friend", "letter": name[:1].upper() or "?",
+                        "online": nid in online, "preview": (("You: " if last.get("mine") else "") + _preview(last))[:90]
+                        if last else "No messages yet", "ts": float(last.get("ts", friend.get("since", 0)) or 0),
+                        "unread": self.friends.unread(nid), "muted": f"friend:{nid}" in muted})
+        # (group chats aren't here: each group has its own place in the sidebar, with its channels)
+        return sorted(out, key=lambda c: -c["ts"])
+
     def _web_page_meta(self, iid: str) -> dict[str, Any]:
         """A page as the browser opens it (UI thread): what opening it does in the window (read markers …), its
         title, whether it has the message bar, and a fingerprint to notice changes."""
@@ -25571,13 +28656,22 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 self._send_read_receipt(friend_id)
                 self.after(10, self._refresh_friend_tree)
                 self.after(10, self._update_title_unread)
-        elif iid.startswith("group:") and iid.endswith(":chat"):
+        elif group_chat_page(iid) is not None:
             self._autofetch_group_media(iid.split(":")[1])
         elif iid == "inbox":
             self.after(1500, lambda: self.settings.set("inbox_seen", time.time()))
+        if iid.startswith("zsite:"):  # (the page itself comes from /site; it isn't polled for changes)
+            parsed = parse_site_url(iid[6:])
+            name = ""
+            if parsed is not None:
+                if parsed[0] == self.node_id:
+                    name = (self.sites.get(parsed[1]) or {}).get("name", "")
+                name = name or (self._remote_sites_view().get(parsed[0], {}).get(parsed[1]) or {}).get("name", "")
+            return {"iid": iid, "title": "🌐 " + (name or (parsed[1] if parsed else "Website")), "digest": "site:" + iid,
+                    "composer": False, "unread": self.friends.total_unread(), "site": "/site?u=" + quote(iid[6:], safe="")}
         html = self._web_render(iid)[1]
         title = render_page(iid, self._web_ctx(iid))[0]
-        composer = (iid.startswith("friend:") and ":find:" not in iid) or bool(re.fullmatch(r"group:[0-9a-f]{64}:chat", iid))
+        composer = (iid.startswith("friend:") and ":find:" not in iid) or group_chat_page(iid) is not None
         return {"iid": iid, "title": prettify_title(title), "digest": hashlib.sha256(html.encode("utf-8", "replace")).hexdigest(),
                 "composer": composer, "unread": self.friends.total_unread()}
 
@@ -25590,13 +28684,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self._current_iid = saved
 
     def _web_render(self, iid: str) -> tuple[dict[str, Any], str]:
-        ctx = self._web_ctx(iid)
-        if iid.startswith("zsite:"):
-            html = _html_page("Website", '<p>Websites inside ZeroNode open in the desktop app — the web interface '
-                                         "doesn't show them yet.</p>")
-        else:
-            html = render_page(iid, ctx)[1]
-        return ctx, html
+        ctx = dict(self._web_ctx(iid), modern=True)   # the new interface (groups have their own place there)
+        return ctx, render_page(iid, ctx)[1]
 
     def _web_view_html(self, iid: str) -> str:
         ctx, html = self._web_render(iid)
@@ -25607,12 +28696,38 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 page = page.replace("<body>", '<body><p class="muted" style="margin:10px 26px 0">🙈 Addresses, invite '
                                     'links and QR codes are hidden. <a href="p2p://privacy/show">👁 Show for '
                                     f'{PRIVACY_REVEAL_S} s</a></p>', 1)
+        # Emoji as real text: the web view draws every one with the system's emoji font (no pictures needed — some
+        # emoji have no bundled picture, and newer emoji fonts can't be drawn into one).
+        page = _EMOJI_MARKER_RE.sub(lambda m: f'<span class="emo">{emoji_text(m.group(1))}</span>'
+                                    if _EMOJI_KEY_RE.match(m.group(1)) else "", page)
         page = insert_chat_images(page, ctx["thumbs"], ctx.get("qr_keys", ()))
+        page = re.sub(r"<!--zn-player:(video|audio):([0-9a-f]{64})-->", lambda m: (
+            f'<video class="player" controls preload="metadata" src="/api/media/{m.group(2)}"></video>'
+            if m.group(1) == "video" else
+            f'<audio class="player" controls preload="metadata" src="/api/media/{m.group(2)}"></audio>'), page)
+        # The new look: the pages' own modern style (same classes), the chosen theme and detail level.
+        page = re.sub(r"<style>.*?</style>", '<link rel="stylesheet" href="/page.css">', page, count=1, flags=re.S)
+        page = page.replace("<html>", f'<html lang="en" {self._page_look_attrs(ctx.get("detail", "simple"))}>', 1)
         return (page.replace('src="zn-img://', 'src="/res/img/').replace('src="zn-qr://', 'src="/res/qr/')
                 .replace('src="zn-emoji://', 'src="/res/emoji/'))
 
+    def _page_look_attrs(self, detail: str = "simple") -> str:
+        """The look of a page in the new interface (theme, accent, font, spacing, messages) as <html> attributes."""
+        settings = self.settings
+
+        def pick(key: str, allowed: Any, default: str) -> str:
+            value = str(settings.get(key))
+            return value if value in allowed else default
+
+        scale = max(80, min(200, int(settings.get("text_scale") or 100)))
+        return (f'data-theme="{pick("theme", dict(LOOK_CHOICES["theme"]), "dark")}" data-detail="{html_escape(detail)}" '
+                f'data-accent="{pick("accent", LOOK_ACCENTS, "blue")}" data-font="{pick("font", dict(LOOK_CHOICES["font"]), "system")}" '
+                f'data-density="{pick("density", dict(LOOK_CHOICES["density"]), "comfortable")}" '
+                f'data-messages="{pick("message_style", dict(LOOK_CHOICES["message_style"]), "lines")}" '
+                f'style="font-size:{scale}%"')
+
     @contextlib.contextmanager
-    def _web_context(self, iid: str, answers: list[Any], server: Optional[WebServer]) -> Any:
+    def _web_context(self, iid: str, answers: list[Any], server: Optional[WebServer], local: bool = False) -> Any:
         """While a browser's click runs (UI thread): the desktop window is left alone, questions go to the browser,
         and whatever the click wants to show (page, messages, copied text, saved files) is collected for it."""
         out: dict[str, Any] = {"nav": None, "logs": [], "copied": "", "downloads": []}
@@ -25653,20 +28768,31 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             out["logs"].append(("err", f"{title}: {message}" if title else str(message)))
             return "ok"
 
+        def local_path(value: Any, key: str = "path") -> Any:
+            """A path from the system's own file dialog — accepted only from the app's own window."""
+            return value.get(key) if (local and isinstance(value, dict)) else None
+
         def pick_file(title: str = "", **_k: Any) -> str:
             token = take({"kind": "file", "title": title or "Choose a file"})
-            path = server.upload_path(str(token)) if (server is not None and token) else None
+            chosen = local_path(token)
+            if chosen:
+                return str(chosen) if Path(str(chosen)).is_file() else ""
+            path = server.upload_path(str(token)) if (server is not None and token and isinstance(token, str)) else None
             return str(path) if path else ""
 
         def pick_files(title: str = "", **_k: Any) -> tuple[str, ...]:
             tokens = take({"kind": "files", "title": title or "Choose files"}) or []
-            paths = [server.upload_path(str(t)) for t in tokens] if server is not None else []
+            chosen = local_path(tokens, "paths")
+            if chosen is not None:
+                return tuple(str(p) for p in chosen if isinstance(p, str) and Path(p).is_file())
+            paths = [server.upload_path(str(t)) for t in tokens] if (server is not None and isinstance(tokens, list)) else []
             return tuple(str(p) for p in paths if p)
 
         def pick_folder(title: str = "", initialdir: Any = None, **_k: Any) -> str:
             value = take({"kind": "folder", "title": title or "Folder", "initial": str(initialdir or ""),
                           "prompt": "A folder on the computer running ZeroNode (full path):"})
-            folder = str(value or "").strip()
+            value = local_path(value) or value
+            folder = str(value or "").strip() if isinstance(value, str) else ""
             if folder and not Path(folder).expanduser().is_dir():
                 out["logs"].append(("err", f"There's no folder {folder} on the computer running ZeroNode."))
                 return ""
@@ -25676,6 +28802,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             name = Path(str(initialfile or "zeronode-export")).name or "zeronode-export"
             if defaultextension and not name.endswith(defaultextension):
                 name += defaultextension
+            if local:  # the app's own window: the system's save dialog
+                chosen = local_path(take({"kind": "save", "title": "Save as", "initial": name}))
+                return str(chosen or "")
             folder = ZERONODE_HOME / "web-uploads" / ("out-" + secrets.token_hex(6))
             folder.mkdir(parents=True, exist_ok=True)
             saves.append(folder / name)
@@ -25703,15 +28832,18 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             patches.append((obj, name, obj.__dict__.get(name) if had else None, had))
             setattr(obj, name, value)
 
-        for name, value in (("_load_page", lambda page: out.__setitem__("nav", page)),
-                            ("_reload_current_page", lambda *_a: None),
-                            ("_new_tab", lambda page=HOME_PAGE: out.__setitem__("nav", page)),
-                            ("_new_background_tab", lambda page: out.__setitem__("nav", page)),
-                            ("_copy_to_clipboard", lambda text: out.__setitem__("copied", str(text))),
-                            ("_open_path", lambda path: out["logs"].append(("sys", f"On the computer running ZeroNode: {path}"))),
-                            ("_focus_composer", lambda *_a: None), ("_focus_search", lambda *_a: None),
-                            ("_scroll_page_bottom", lambda *_a: None), ("_show_welcome", lambda *_a: None),
-                            ("wait_window", wait_window), ("log", log)):
+        overrides: list[tuple[str, Any]] = [
+            ("_load_page", lambda page: out.__setitem__("nav", page)),
+            ("_reload_current_page", lambda *_a: None),
+            ("_new_tab", lambda page=HOME_PAGE: out.__setitem__("nav", page)),
+            ("_new_background_tab", lambda page: out.__setitem__("nav", page)),
+            ("_copy_to_clipboard", lambda text: out.__setitem__("copied", str(text))),
+            ("_focus_composer", lambda *_a: None), ("_focus_search", lambda *_a: None),
+            ("_scroll_page_bottom", lambda *_a: None), ("_show_welcome", lambda *_a: None),
+            ("wait_window", wait_window), ("log", log), ("_web_take", take)]
+        if not local:  # (in the app's own window, "open" and "show in folder" really open things on this computer)
+            overrides.append(("_open_path", lambda path: out["logs"].append(("sys", f"On the computer running ZeroNode: {path}"))))
+        for name, value in overrides:
             patch(self, name, value)
         for module, funcs in ((sd, {"askstring": ask_text, "askinteger": ask_int}),
                               (mb, {"askyesno": ask_yes, "askokcancel": ask_yes, "showinfo": tell, "showwarning": tell,
@@ -25744,15 +28876,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 if path.is_file() and server is not None:
                     out["downloads"].append("/api/dl/" + server.offer_download(path, path.name))
 
-    def _web_action(self, iid: str, url: str, text: str, answers: list[Any], server: Optional[WebServer]) -> dict[str, Any]:
+    def _web_action(self, iid: str, url: str, text: str, answers: list[Any], server: Optional[WebServer],
+                    local: bool = False) -> dict[str, Any]:
         """A click (or the address bar) from the browser, run exactly like in the window (UI thread)."""
         result: dict[str, Any] = {}
-        if url:
+        if url and not local:
             m = re.match(r"^p2p://(open|reveal|play)/([0-9a-f]{64})", url)
             if m:  # a file on the computer running ZeroNode → into the browser's downloads
                 path = self._content_path(m.group(2))
                 return {"downloads": [f"/api/file/{m.group(2)}"]} if path else {"error": "That file isn't downloaded yet."}
-        with self._web_context(iid, answers, server) as out:
+        with self._web_context(iid, answers, server, local) as out:
             try:
                 if url:
                     self._on_link_click(url)
@@ -25785,27 +28918,33 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         if "need" in result:  # asked a question: nothing to show yet (the click runs again with the answer)
             return {"need": result["need"]}
         nav = out["nav"]
-        if nav is not None and nav.startswith("zsite:"):
-            result["error"] = "Websites inside ZeroNode open in the desktop app for now."
-            nav = None
         result.update(nav=nav, logs=out["logs"][-8:], copied=out["copied"], downloads=out["downloads"])
         return result
 
-    def _web_send(self, iid: str, text: str, upload: Optional[Path]) -> dict[str, Any]:
-        """The browser's message bar (UI thread)."""
+    def _web_send(self, iid: str, text: str, upload: Optional[Path], at: float = 0.0) -> dict[str, Any]:
+        """The browser's message bar (UI thread); *at* = send later."""
+        channel = ""
         if iid.startswith("friend:"):
             kind, ident = "friend", iid.split(":")[1]
-        elif re.fullmatch(r"group:[0-9a-f]{64}:chat", iid):
-            kind, ident = "group", iid.split(":")[1]
+        elif group_chat_page(iid) is not None:
+            (ident, channel), kind = group_chat_page(iid), "group"
         else:
             return {"error": "Open a chat first."}
         with self._web_context(iid, [], None) as out:
             try:
-                if upload is not None:
-                    self._send_chat_file(kind, ident, upload, clean_chat_text(text))
+                if at and not math.isfinite(at):
+                    return {"error": "That time isn't valid."}
+                if at:
+                    if upload is not None:
+                        return {"error": "Files can't be scheduled yet — send them now, or schedule a message."}
+                    if at < time.time() + 30 or at > time.time() + 366 * 86400:
+                        return {"error": "Pick a time in the future (within a year)."}
+                    ok = self._schedule_message(kind, ident, channel, text, at)
+                elif upload is not None:
+                    self._send_chat_file(kind, ident, upload, clean_chat_text(text), channel=channel)
                     ok = True
                 else:
-                    ok = self._send_chat(kind, ident, text)
+                    ok = self._send_chat(kind, ident, text, channel=channel)
             except Exception as exc:  # noqa: BLE001
                 return {"error": f"Couldn't send: {exc}"}
         return {"ok": bool(ok), "logs": out["logs"][-5:]}
@@ -25908,6 +29047,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
 
     def _ask_open_download(self, name: str, can_preview: bool) -> str:
         """Modal choice for a downloaded file: preview / folder / external / cancel."""
+        if getattr(self, "_web_asking", False):
+            options = ([{"value": "preview", "label": "👁 Safe preview", "hint": "inside ZeroNode — nothing can reach the network"}]
+                       if can_preview else []) + [
+                {"value": "folder", "label": "📂 Show in folder"},
+                {"value": "external", "label": "Open with another program", "hint": "may reveal your IP", "danger": True}]
+            return self._web_ask({"kind": "choice", "title": "Open a downloaded file", "options": options,
+                                  "prompt": f"'{name}' came from another person. Other programs (PDF viewers, office "
+                                            "suites, browsers, media players) can load things planted in a file and "
+                                            "reveal your real IP address, bypassing Tor."}) or "cancel"
         dialog = tk.Toplevel(self)
         dialog.title("Open downloaded file")
         dialog.configure(bg=COLOR_BG_PANEL)
@@ -25951,8 +29099,37 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.wait_window(dialog)
         return result["choice"]
 
+    def _web_preview(self, path: Path, kind: str) -> None:
+        """Safe preview in the new interface: text, or a picture made here (never the file itself), in the window."""
+        need: dict[str, Any] = {"kind": "info", "title": f"Safe preview — {path.name}"}
+        png: Optional[bytes] = None
+        try:
+            if kind == "audio":
+                info = wav_info(path) or {}
+                need["prompt"] = f"🎵 {path.name} · {info.get('seconds', 0):.1f} s · {info.get('rate', 0)} Hz"
+                png = wav_waveform_png(path)
+            elif kind == "pdf":
+                info = pdf_summary(path)
+                flags = [w for flag, w in (("javascript", "contains JavaScript"), ("launch", "can launch programs"),
+                                           ("embedded", "has embedded files"), ("encrypted", "is encrypted")) if info[flag]]
+                need["prompt"] = (f"📄 {info['title'] or path.name} · {info['pages']} page(s)"
+                                  + (" · ⚠ This PDF " + ", ".join(flags) + "." if flags else ""))
+                png = pdf_first_page_png(path)
+            elif kind in ("photo", "image"):
+                png = reencode_web_image(path.read_bytes()) if kind == "photo" else make_thumbnail_png(path, (1000, 800))
+            else:
+                need["text"] = path.read_bytes()[:200_000].decode("utf-8", "replace")
+        except (OSError, ValueError) as exc:
+            need["prompt"] = f"Couldn't preview it: {exc}"
+        if png:
+            need["image"] = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        self._web_ask(need)
+
     def _safe_preview(self, path: Path, kind: str) -> None:
         """Show text or PNG/GIF inside ZeroNode — no external program, no network."""
+        if getattr(self, "_web_asking", False):
+            self._web_preview(path, kind)
+            return
         window = tk.Toplevel(self)
         window.title(f"Safe preview — {path.name}")
         window.configure(bg=COLOR_BG_DARK)
@@ -26636,6 +29813,8 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
         self._restore_shares()
         self.runtime.submit(self._network_task())
         self.runtime.submit(self._transfer_maintenance_task())
+        self.after(20_000, self._schedule_check)       # send later, remind me
+        self.after(25_000, self._event_reminder_check)  # (the classic window starts both itself)
 
     # -- window-only behaviour -------------------------------------------------
     def log(self, tag: str, message: str) -> None:
@@ -26730,7 +29909,36 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
             elif a.get("reply"):
                 row = self.friends.find(str(a["id"]), str(a["reply"])) or {}
                 self._reply_to = (str(a["id"]), str(a["reply"]), row.get("text", ""))
-            return self._send_chat(str(a["kind"]), str(a["id"]), str(a["text"]))
+            return self._send_chat(str(a["kind"]), str(a["id"]), str(a["text"]), channel=a.get("channel"))
+        if cmd == "channel":  # make a channel (what the ＋ channel form does); returns its id
+            cid = secrets.token_hex(32)
+            ok = self._channel_op(str(a["group_id"]), cid, "set", clean_channel_name(a["name"]), str(a.get("topic", "")),
+                                  str(a.get("who", "all")), note=f"# new channel {a['name']}")
+            return cid if ok else ""
+        if cmd == "cloud_add":  # ☁ add a folder to the personal cloud (what "Add a folder" does)
+            return self._cloud_add(Path(str(a["path"])))
+        if cmd == "cloud_folders":
+            return [{"cloud": i["cloud"], "path": i["path"], "state": i["state"], "device": i["friend"]}
+                    for _f, i in self.folders.all() if i.get("cloud")]
+        if cmd == "cloud_versions":
+            folder = self._cloud_versions(str(a["cloud"]))
+            return sorted(p.name for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else []
+        if cmd == "watch_start":  # join a watch-together session in a chat (what "Watch together" / "Join" do)
+            self._watch_state()[1][str(a["cid"])] = str(a["chat"])
+            return self._watch_update(str(a["cid"]), str(a["state"]), float(a["pos"]))
+        if cmd == "watch_info":
+            return self._watch_info(str(a["cid"]))
+        if cmd == "schedule":  # ⏱ send later (what the message bar's ⏱ does)
+            return self._schedule_message(str(a["kind"]), str(a["id"]), str(a.get("channel", "")), str(a["text"]),
+                                          float(a["at"]))
+        if cmd == "schedule_due":  # what the 20-second timer does
+            self._schedule_due()
+            return [i["text"] for i in self.settings.get("scheduled")]
+        if cmd == "role_op":  # a role change (what the admin panel's role links do)
+            return self._role_op(str(a["group_id"]), dict(a["op"]))
+        if cmd == "group_channels":
+            group = self.groups.get(str(a["group_id"]))
+            return {cid: c["name"] for cid, c in group_chat_state(group, self.groups)["channels"].items()} if group else {}
         if cmd == "group_poll":
             return self._group_special_post(str(a["group_id"]), poll={"q": str(a["q"]), "options": list(a["options"])})
         if cmd == "group_event":
@@ -26745,7 +29953,7 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
         if cmd == "group_messages":
             group = self.groups.get(str(a["group_id"]))
             return _group_chat_messages(group, {"groups": self.groups, "node_id": self.node_id, "friends": self.friends,
-                                                "settings": self.settings}) if group else []
+                                                "settings": self.settings}, a.get("channel")) if group else []
         if cmd == "chat_op":
             extra = {k: a[k] for k in ("emoji", "text") if k in a}
             return self._chat_op(str(a["node_id"]), str(a["kind"]), str(a["id"]), **extra)
@@ -27267,6 +30475,400 @@ def web_setup_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# The desktop app's new interface: the core runs without Tk, and a native window shows the web interface
+# (Windows: pywebview + Edge WebView2 · Linux: the system's GTK + WebKitGTK through a small helper that runs on the
+# system's own Python — nothing extra inside the AppImage). Neither there: the classic Tk window.
+# ---------------------------------------------------------------------------
+WINDOW_HELPER_GTK = r"""
+import json, os, sys
+import gi
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("WebKit2", "4.1")
+except ValueError:
+    gi.require_version("WebKit2", "4.0")
+from gi.repository import GLib, Gtk, WebKit2
+
+url, title, background, icon = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+origin = url.split("/?", 1)[0].rstrip("/") + "/"
+state = {"quit": False}
+
+manager = WebKit2.UserContentManager()
+manager.register_script_message_handler("znpick")
+context = WebKit2.WebContext.new_ephemeral()          # nothing kept on disk (no cache, no cookies)
+view = WebKit2.WebView(web_context=context, user_content_manager=manager)
+settings = view.get_settings()
+for name, value in (("enable-developer-extras", False), ("enable-plugins", False), ("enable-java", False),
+                    ("javascript-can-open-windows-automatically", False), ("enable-media-stream", False),
+                    ("enable-webgl", False), ("enable-webaudio", True)):
+    try:
+        settings.set_property(name, value)
+    except TypeError:
+        pass
+
+win = Gtk.Window(title=title)
+win.set_default_size(1280, 820)
+if icon and os.path.isfile(icon):
+    try:
+        win.set_icon_from_file(icon)
+    except GLib.Error:
+        pass
+win.add(view)
+
+
+def reply(paths):
+    script = "window.__znPickDone && window.__znPickDone(" + json.dumps(paths) + ")"
+    if hasattr(view, "evaluate_javascript"):
+        view.evaluate_javascript(script, -1, None, None, None, None, None)
+    else:
+        view.run_javascript(script, None, None, None)
+
+
+def on_pick(_manager, result):
+    value = result.get_js_value() if hasattr(result, "get_js_value") else result
+    try:
+        request = json.loads(value.to_string())
+    except ValueError:
+        return reply([])
+    kind = request.get("kind")
+    action = {"folder": Gtk.FileChooserAction.SELECT_FOLDER, "save": Gtk.FileChooserAction.SAVE}.get(
+        kind, Gtk.FileChooserAction.OPEN)
+    dialog = Gtk.FileChooserNative.new({"folder": "Choose a folder", "save": "Save as"}.get(kind, "Choose"),
+                                       win, action, None, None)
+    dialog.set_select_multiple(kind == "files")
+    if kind == "save":
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_name(str(request.get("initial") or "zeronode-export"))
+    response = dialog.run()
+    paths = list(dialog.get_filenames()) if response == Gtk.ResponseType.ACCEPT else []
+    dialog.destroy()
+    reply(paths)
+
+
+manager.connect("script-message-received::znpick", on_pick)
+
+
+def on_policy(_view, decision, kind):
+    if kind in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION, WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
+        target = decision.get_navigation_action().get_request().get_uri() or ""
+        if not (target.startswith(origin) or target == "about:blank" or target.startswith("about:srcdoc")):
+            decision.ignore()   # ZeroNode never opens other sites in its window
+            return True
+    return False
+
+
+view.connect("decide-policy", on_policy)
+
+
+def on_delete(*_args):
+    if background and not state["quit"]:
+        win.iconify()            # keeps running: messages, transfers and websites keep working
+        return True
+    return False
+
+
+win.connect("delete-event", on_delete)
+win.connect("destroy", lambda *_a: Gtk.main_quit())
+
+
+def on_stdin(source, _condition):
+    line = source.readline()
+    if not line:
+        return False
+    if line.strip() == "raise":
+        win.deiconify()
+        win.present()
+    elif line.strip() == "quit":
+        state["quit"] = True
+        win.destroy()
+    return True
+
+
+GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, on_stdin)
+view.load_uri(url)
+win.show_all()
+Gtk.main()
+"""
+
+
+def system_child_env() -> dict[str, str]:
+    """For starting a program of the SYSTEM (not ours): none of the app build's library paths."""
+    env = clean_child_environment()
+    env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+    for key in ("LD_LIBRARY_PATH", "GDK_PIXBUF_MODULE_FILE", "GIO_MODULE_DIR", "GTK_PATH", "GTK_DATA_PREFIX",
+                "XDG_DATA_DIRS_ORIG", "SSL_CERT_FILE", "PYTHONNOUSERSITE"):
+        env.pop(key, None)
+    if os.environ.get("LD_LIBRARY_PATH_ORIG"):
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+    return env
+
+
+_GTK_PROBE = ("import gi\ngi.require_version('Gtk', '3.0')\ntry:\n    gi.require_version('WebKit2', '4.1')\n"
+              "except ValueError:\n    gi.require_version('WebKit2', '4.0')\nfrom gi.repository import Gtk, WebKit2\nprint('ok')")
+
+
+def system_gtk_python() -> str:
+    """The system's Python with GTK 3 + WebKitGTK (Linux desktops usually have both), or ""."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    seen: set[str] = set()
+    for candidate in ("/usr/bin/python3", "/usr/local/bin/python3", shutil.which("python3") or ""):
+        if not candidate or candidate in seen or not os.access(candidate, os.X_OK):
+            continue
+        seen.add(candidate)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            probe = subprocess.run([candidate, "-I", "-c", _GTK_PROBE], env=system_child_env(), capture_output=True,
+                                   text=True, timeout=20)
+            if probe.returncode == 0 and "ok" in probe.stdout:
+                return candidate
+    return ""
+
+
+def webview2_installed() -> bool:
+    """Windows: is Microsoft's Edge WebView2 runtime there (built into Windows 11, and Windows 10 since 2021)?"""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    client = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root, path in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\" + client),
+                       (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\" + client), (winreg.HKEY_CURRENT_USER, "Software\\" + client)):
+        with contextlib.suppress(OSError):
+            with winreg.OpenKey(root, path) as key:
+                version = str(winreg.QueryValueEx(key, "pv")[0])
+                if version and version != "0.0.0.0":
+                    return True
+    return False
+
+
+def desktop_window_engine() -> str:
+    """How the new interface gets its window: "pywebview", "gtk" (system helper) or "" (use the classic window)."""
+    if os.environ.get("ZERONODE_CLASSIC_UI"):
+        return ""
+    if importlib.util.find_spec("webview") is not None and (
+            (sys.platform == "win32" and webview2_installed()) or sys.platform == "darwin"
+            or importlib.util.find_spec("gi") is not None or importlib.util.find_spec("qtpy") is not None):
+        return "pywebview"  # (never Windows' old Internet Explorer engine: the interface needs a modern one)
+    if system_gtk_python():
+        return "gtk"
+    return ""
+
+
+class _PickBridge:
+    """pywebview: the system's file dialog for the app's own window. Called by ZeroNode (the page asks over its local
+    connection, /api/pick) — not through pywebview's JS bridge, which builds functions with eval and the window's
+    security policy rightly forbids that."""
+
+    def __init__(self) -> None:
+        self._window: Any = None
+
+    def pick(self, kind: str, initial: str = "") -> list[str]:
+        import webview
+        dialog_kind = getattr(webview, "FileDialog", None)
+        kinds = {"folder": getattr(dialog_kind, "FOLDER", getattr(webview, "FOLDER_DIALOG", 20)),
+                 "save": getattr(dialog_kind, "SAVE", getattr(webview, "SAVE_DIALOG", 30))}
+        chosen = self._window.create_file_dialog(kinds.get(kind, getattr(dialog_kind, "OPEN", getattr(webview, "OPEN_DIALOG", 10))),
+                                                allow_multiple=(kind == "files"), save_filename=str(initial or ""))
+        if not chosen:
+            return []
+        return [str(chosen)] if isinstance(chosen, str) else [str(p) for p in chosen]
+
+
+class DesktopNode(HeadlessNode):  # type: ignore[misc]
+    """The desktop app with the new interface: ZeroNode's core without Tk, shown in a native window."""
+
+    desktop_ui = True
+    _notify_bell = ZeroNodeApp._notify_bell
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        super().__init__(args)
+        set_page_theme(self.settings.get("theme"), int(self.settings.get("text_scale")))  # (pages follow the theme)
+        set_ui_language(self.settings.get("language"))
+        self._quit = threading.Event()
+        self._show_hook: Optional[Callable[[], None]] = None
+        self._updates_enabled = not getattr(args, "no_update_check", False)
+        if self._updates_enabled:
+            self.runtime.submit(self._update_loop())
+        self._start_traffic_sampler()
+        backend = AppWebBackend(self)
+        self._window_server = WebServer(backend, "127.0.0.1", 0)
+        backend.server = self._window_server
+        self.runtime.submit(self._window_server.start()).result(timeout=15)
+        self._web_start()  # the web interface for other devices, if it's switched on
+
+    def window_url(self) -> str:
+        port = self._window_server.server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}/?auto={self._window_server.issue_auto_token()}"
+
+    def log(self, tag: str, message: str) -> None:
+        super().log(tag, message)
+        with contextlib.suppress(Exception):
+            print(f"[{tag}] {mask_private_text(message)}", flush=True)
+
+    def _desktop_quit(self) -> None:
+        self._quit.set()
+
+    def _on_close(self) -> None:
+        self._quit.set()
+
+    def _show_window(self) -> None:
+        if self._show_hook is not None:
+            self._show_hook()
+
+    def _prompt_update(self, release: dict[str, Any], required: bool = False) -> None:
+        """No dialog: the Updates page offers it (and a notification says so); a required update installs itself."""
+        latest = str(release.get("tag_name", "")).lstrip("v")
+        self._pending_release = release
+        if not required:
+            self.log("ok", f"⬆ ZeroNode v{latest} is available — Settings → Updates → Install it.")
+            self._desktop_notify("ZeroNode update", f"Version {latest} is available (Settings → Updates).")
+            return
+        target = app_update_target()
+        assets = {str(a.get("name")): a for a in (release.get("assets") or []) if isinstance(a, dict)}
+        if target is not None and release_keys_configured() and target[1] in assets \
+                and target[1] + RELEASE_SIG_SUFFIX in assets and os.access(target[0].parent, os.W_OK):
+            self._update_installing = latest
+            asset, sig = assets[target[1]], assets[target[1] + RELEASE_SIG_SUFFIX]
+            self.log("sys", f"Downloading ZeroNode v{latest} through Tor …")
+            self.runtime.submit(self._app_update_task(latest, str(asset["browser_download_url"]),
+                                                      str(sig["browser_download_url"]), target[0]))
+            return
+        code, sig = assets.get(RELEASE_ASSET_NAME), assets.get(RELEASE_ASSET_NAME + RELEASE_SIG_SUFFIX)
+        if not FROZEN and release_keys_configured() and code is not None and sig is not None:
+            self._update_installing = latest
+            self.log("sys", f"Downloading signed v{latest} through Tor …")
+            self.runtime.submit(self._signed_update_task(latest, str(code["browser_download_url"]),
+                                                         str(sig["browser_download_url"])))
+            return
+        page = RELEASES_PAGE.format(owner=GITHUB_OWNER, repo=GITHUB_REPO)
+        self.log("ok", f"ZeroNode v{latest} is available: {page} (open it in Tor Browser).")
+
+    def _offer_restart(self, version: str, target: Path) -> None:
+        self._restart_version, self._restart_target, self._pending_release = version, target, None
+        self.log("ok", f"✔ ZeroNode v{version} is installed — Settings → Updates → Restart now (or next time).")
+        self._desktop_notify("ZeroNode updated", f"Version {version} is installed. Restart ZeroNode to use it.")
+
+    def _confirm_install_update(self, version: str, code: bytes) -> None:
+        try:
+            backup = install_source_release(code, Path(__file__).resolve(), version) if code[:4] == b"PK\x03\x04" \
+                else install_release_file(code, Path(__file__).resolve(), version)
+        except Exception as exc:  # noqa: BLE001
+            self.log("err", f"Update install failed (nothing changed): {exc}")
+            self._update_installing = ""
+            return
+        self._restart_version, self._pending_release = version, None
+        self.log("ok", f"✔ ZeroNode v{version} installed (previous version kept in {backup}). Restart ZeroNode to use it.")
+
+    def shutdown(self) -> None:
+        self.log("sys", "Shutting down ZeroNode — closing sockets and stopping the asyncio loop...")
+        with contextlib.suppress(Exception):
+            self.seed_stats.save()
+        self._web_stop()
+        with contextlib.suppress(Exception):
+            self.runtime.submit(self._window_server.stop()).result(timeout=3)
+        instance = getattr(self, "_instance", None)
+        if instance is not None:
+            instance.close()
+        self.runtime.stop(timeout=3.0)
+
+
+def _desktop_ui_loop(node: DesktopNode, until: Callable[[], bool]) -> None:
+    """What the Tk main loop did: run the queued UI work (clicks, page updates) until told to stop."""
+    while not node._quit.is_set() and not until():
+        node.runtime.drain_ui_queue()
+        node._quit.wait(0.02)
+
+
+def run_desktop(args: argparse.Namespace, engine: str) -> int:
+    """The desktop app with the new interface (see desktop_window_engine)."""
+    node = DesktopNode(args)
+    background = bool(node.settings.get("run_in_background"))
+    title = f"{APP_NAME}" + (f" — {node.friends.profile_name}" if node.friends.profile_name else "")
+    with contextlib.suppress(OSError):
+        node._instance = InstanceServer(ZERONODE_HOME, node._show_window)
+    icon_path = ZERONODE_HOME / "zeronode-icon.png"
+    with contextlib.suppress(OSError, Exception):
+        if not icon_path.is_file():
+            icon_path.write_bytes(render_icon_png(128))
+    print(f"{APP_NAME} is running — its window is open. Close it with ⏻ Quit, or press Ctrl+C here.", flush=True)
+    try:
+        if engine == "pywebview":
+            import webview
+            bridge = _PickBridge()
+            window = webview.create_window(title, node.window_url(), width=1280, height=820,
+                                           min_size=(420, 520), background_color="#0E1116", text_select=True)
+            bridge._window = window
+            node._native_pick = bridge.pick
+
+            def on_closing() -> bool:
+                if background and not node._quit.is_set():
+                    window.minimize()
+                    return False
+                node._quit.set()
+                return True
+
+            window.events.closing += on_closing
+
+            def show() -> None:
+                with contextlib.suppress(Exception):
+                    window.restore()
+                    window.show()
+
+            node._show_hook = show
+
+            def worker() -> None:
+                _desktop_ui_loop(node, lambda: False)
+                with contextlib.suppress(Exception):
+                    window.destroy()
+
+            threading.Thread(target=worker, name="zeronode-ui", daemon=True).start()
+            gui = "edgechromium" if sys.platform == "win32" else \
+                "gtk" if sys.platform.startswith("linux") and importlib.util.find_spec("gi") is not None else None
+            webview.start(gui=gui, private_mode=True)
+            node._quit.set()
+        else:
+            python = system_gtk_python()
+            proc_box: dict[str, Any] = {}
+
+            def spawn() -> None:
+                proc_box["proc"] = subprocess.Popen(
+                    [python, "-I", "-c", WINDOW_HELPER_GTK, node.window_url(), title, "1" if background else "0",
+                     str(icon_path)], stdin=subprocess.PIPE, env=system_child_env(), text=True)
+
+            def show() -> None:
+                proc = proc_box.get("proc")
+                if proc is not None and proc.poll() is None:
+                    with contextlib.suppress(OSError, ValueError):
+                        proc.stdin.write("raise\n")
+                        proc.stdin.flush()
+                else:
+                    node.runtime.post_to_ui(spawn)
+
+            node._show_hook = show
+            spawn()
+
+            def window_gone() -> bool:
+                proc = proc_box.get("proc")
+                return proc is not None and proc.poll() is not None and not background
+
+            _desktop_ui_loop(node, window_gone)
+            proc = proc_box.get("proc")
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                if proc.poll() is None:
+                    proc.terminate()
+    except KeyboardInterrupt:
+        print("\nCtrl+C — stopping ZeroNode …", flush=True)
+    finally:
+        node.shutdown()
+    print(f"{APP_NAME} stopped.", flush=True)
+    return 0
+
+
 class _LiveNode:
     """Test-driver handle for one headless node process."""
 
@@ -27529,6 +31131,13 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("group chat B → A", bool(wait(lambda: any(p["text"] == "hi group from B" for p in A.call("group_posts", group_id=gid)), 15)))
         A.call("chat", kind="group", id=gid, text="hi group from A")
         step("group chat A → B", bool(wait(lambda: any(p["text"] == "hi group from A" for p in B.call("group_posts", group_id=gid)), 15)))
+        A.call("schedule", kind="group", id=gid, text="sent later by A", at=time.time() + 2)
+        step("send later: waits until its time", A.call("schedule_due") == ["sent later by A"]
+             and not any(p["text"] == "sent later by A" for p in B.call("group_posts", group_id=gid)))
+        time.sleep(2.5)
+        A.call("schedule_due")
+        step("send later: sent at its time and B gets it",
+             bool(wait(lambda: any(p["text"] == "sent later by A" for p in B.call("group_posts", group_id=gid)), 15)))
         def gmsg(node: Any, text: str = "", post_id: str = "") -> dict[str, Any]:
             return next((m for m in node.call("group_messages", group_id=gid)
                          if (text and m["text"] == text) or (post_id and m["id"] == post_id)), {})
@@ -27568,6 +31177,32 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("group disappearing messages: the owner's timer reaches members",
              bool(wait(lambda: "this one stays" in [m["text"] for m in B.call("group_messages", group_id=gid)], 15)))
         A.call("group_op", group_id=gid, kind="ttl", id="0" * 64, value=0)
+        step("group channels: B (not an admin) can't make a channel", B.call("channel", group_id=gid, name="b-spam") == "")
+        trip = A.call("channel", group_id=gid, name="Trip planning")
+        step("group channels: the owner's new #trip-planning reaches B",
+             bool(wait(lambda: B.call("group_channels", group_id=gid).get(trip) == "trip-planning", 15)))
+        A.call("chat", kind="group", id=gid, text="route ideas in the channel", channel=trip)
+        step("group channels: a message in #trip-planning shows there for B — not in #general", bool(wait(
+            lambda: "route ideas in the channel" in [m["text"] for m in B.call("group_messages", group_id=gid, channel=trip)], 15))
+             and "route ideas in the channel" not in [m["text"] for m in B.call("group_messages", group_id=gid, channel="")])
+        helpers = "d1" * 32
+        step("group roles: B can't make roles", B.call("role_op", group_id=gid, op={
+            "id": helpers, "action": "set", "name": "Helpers", "rank": 1, "color": "#4ADE80", "perms": ["channels"]}) is False)
+        A.call("role_op", group_id=gid, op={"id": helpers, "action": "set", "name": "Helpers", "rank": 1, "color": "#4ADE80",
+                                            "perms": ["channels"]})
+        A.call("role_op", group_id=gid, op={"id": helpers, "action": "assign", "who": B.node_id})
+        made = wait(lambda: B.call("channel", group_id=gid, name="helpers-made") or "", 15)
+        step("group roles: with the owner's 'Helpers' role B makes a channel, and A accepts it",
+             bool(made) and bool(wait(lambda: A.call("group_channels", group_id=gid).get(made) == "helpers-made", 15)))
+        movie = "ee" * 32
+        A.call("watch_start", cid=movie, chat=f"group:{gid}", state="play", pos=12.0)
+        step("watch together: B sees that A is watching in the group",
+             bool(wait(lambda: any(o["chat"] == f"group:{gid}" for o in B.call("watch_info", cid=movie)["others"]), 15)))
+        B.call("click", url=f"p2p://watch/join/{movie}/group/{gid}")
+        A.call("watch_start", cid=movie, chat=f"group:{gid}", state="pause", pos=30.0)
+        step("watch together: A's pause and jump reach B",
+             bool(wait(lambda: (lambda w: w.get("state") == "pause" and abs(w.get("pos", 0) - 30.0) < 0.5
+                                and not w.get("by_me"))(B.call("watch_info", cid=movie)), 15)))
         step("non-member C knows nothing about the group", C.call("group_info", group_id=gid) is None
              and C.node_id not in A.call("group_info", group_id=gid)["members"])
         a_page = A.call("group_page", group_id=gid)
@@ -28090,6 +31725,28 @@ def run_live_test(args: argparse.Namespace) -> int:
              bool(wait(lambda: "from A's second computer" in texts("B", "A"), 30)))
         step("linked devices: A's own chat history gets the message sent on L",
              bool(wait(lambda: "from A's second computer" in texts("A", "B"), 30)))
+        # 9b2. Personal cloud: a folder on A appears on L by itself; changes, new files and deletions go both ways
+        a_cloud = root / "A-photos"
+        a_cloud.mkdir()
+        (a_cloud / "notes.txt").write_text("version 1", encoding="utf-8")
+        cloud = A.call("cloud_add", path=str(a_cloud))
+        l_folder = wait(lambda: next((Path(f["path"]) for f in L.call("cloud_folders") if f["cloud"] == cloud
+                                      and (Path(f["path"]) / "notes.txt").is_file()), None), 60)
+        step("personal cloud: A's folder appears on its linked laptop by itself (only own devices)",
+             bool(l_folder) and (l_folder / "notes.txt").read_text(encoding="utf-8") == "version 1", str(l_folder))
+        if l_folder:
+            time.sleep(1.2)
+            (l_folder / "from-laptop.txt").write_text("made on L", encoding="utf-8")
+            step("personal cloud: a new file on the laptop reaches A",
+                 bool(wait(lambda: (a_cloud / "from-laptop.txt").is_file(), 60)))
+            time.sleep(1.2)
+            (a_cloud / "notes.txt").write_text("version 2", encoding="utf-8")
+            step("personal cloud: a change on A reaches the laptop, and the laptop keeps the old version",
+                 bool(wait(lambda: (l_folder / "notes.txt").read_text(encoding="utf-8") == "version 2", 60))
+                 and any(n.startswith("notes.txt") for n in L.call("cloud_versions", cloud=cloud)))
+            (a_cloud / "from-laptop.txt").unlink()
+            step("personal cloud: a deletion on A moves the laptop's copy to the sync bin",
+                 bool(wait(lambda: not (l_folder / "from-laptop.txt").exists(), 60)))
         L.call("device_unlink", node_id=A.node_id)
         A.call("device_unlink", node_id=L.node_id)
         unlinked = wait(lambda: L.node_id not in A.call("devices") and A.node_id not in L.call("devices"), 20)
@@ -29706,6 +33363,8 @@ def run_selftest(args: argparse.Namespace) -> int:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
 
+        drop_onion: dict[str, Any] = {}
+
         async def _add_onion_test() -> tuple[Optional[str], bool, bool]:
             server = await asyncio.start_server(_mock_control, "127.0.0.1", 0)
             port = server.sockets[0].getsockname()[1]
@@ -29714,6 +33373,10 @@ def run_selftest(args: argparse.Namespace) -> int:
             try:
                 address = await mgr.add_onion(local_port=54321)
                 alive = mgr.control_alive()
+                drop_onion["new"] = await mgr.add_drop_onion(4567)
+                drop_onion["again"] = await mgr.add_drop_onion(4567, "ED25519-V3:" + "A" * 86)
+                drop_onion["evil"] = await mgr.add_drop_onion(4567, "ED25519-V3:x\r\nDEL_ONION y")
+                await mgr.del_drop_onion("abcdefghijklmnop234567abcdefghijklmnop234567abcdefghijkl")
                 rotated = await mgr.newnym()
                 await mgr.close_control()
                 return address, alive, rotated
@@ -29736,6 +33399,13 @@ def run_selftest(args: argparse.Namespace) -> int:
             and any(c.startswith("DEL_ONION " + "abcdefghijklmnop234567abcdefghijklmnop234567abcdefghijkl") for c in cmds),
         )
         check("tor NEWNYM rotation over held control session", newnym_ok and "SIGNAL NEWNYM" in cmds)
+        check("drop links: an onion service of their own (port 80 → the drop server), brought back with its key, removed "
+              "on stop; a key that isn't one is refused",
+              drop_onion.get("new") == ("abcdefghijklmnop234567abcdefghijklmnop234567abcdefghijkl", "ED25519-V3:abcd")
+              and drop_onion.get("again") is not None and drop_onion.get("evil") is None
+              and "ADD_ONION NEW:ED25519-V3 Port=80,127.0.0.1:4567" in cmds
+              and any(c.startswith("ADD_ONION ED25519-V3:AAAA") for c in cmds) and not any("DEL_ONION y" in c for c in cmds),
+              str(drop_onion))
 
         # Cookie auth discovered from PROTOCOLINFO (system Tor default) + password quoting.
         cookie_dir = Path(tempfile.mkdtemp(prefix="zn-cookie-"))
@@ -32195,6 +35865,58 @@ def run_selftest(args: argparse.Namespace) -> int:
           and "install-server.sh" in SOURCE_RELEASE_FILES and DEFAULT_SETTINGS["web_ui"] is False
           and DEFAULT_SETTINGS["web_bind"] == "local")
 
+    # --- The new interface: its page is self-contained; the desktop window's helper and sign-in are safe ---
+    from zeronode_parts import webui_assets as _assets
+    import ast as _ast
+    shell = _assets.APP_HTML + _assets.LOGIN_HTML
+    no_inline_js = all('src="' in tag for tag in re.findall(r"<script[^>]*>", shell))
+    no_outside = not re.search(r"(?:src|href)=\"https?://", shell + _assets.APP_CSS) and "fonts.googleapis" not in _assets.APP_CSS
+    icon_block = _assets.APP_JS[_assets.APP_JS.index("const ICONS = {"):_assets.APP_JS.index("};", _assets.APP_JS.index("const ICONS = {"))]
+    icon_names = set(re.findall(r"\b([a-z_]+): \"", icon_block))
+    top_level = {iid for iid, parent, _t in TREE_STRUCTURE if parent is None}
+    icons_ok = top_level <= icon_names and set(re.findall(r'data-icon="([a-z_]+)"', _assets.APP_HTML)) <= icon_names
+    helper_ok = True
+    try:
+        _ast.parse(WINDOW_HELPER_GTK)
+    except SyntaxError:
+        helper_ok = False
+    saved_env = dict(os.environ)
+    try:
+        os.environ.update(LD_LIBRARY_PATH="/tmp/_MEIxyz", _MEIPASS2="/tmp/_MEIxyz", PYTHONHOME="/x", APPDIR="/tmp/.mount")
+        child = system_child_env()
+        env_ok = not any(k in child for k in ("LD_LIBRARY_PATH", "_MEIPASS2", "PYTHONHOME", "APPDIR", "PYINSTALLER_RESET_ENVIRONMENT"))
+        os.environ["ZERONODE_CLASSIC_UI"] = "1"
+        classic_ok = desktop_window_engine() == ""
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+    token_server = WebServer(None, "127.0.0.1", 0)  # type: ignore[arg-type]
+    t1, t2 = token_server.issue_auto_token(), token_server.issue_auto_token()
+    tokens_ok = t1 != t2 and len(t1) >= 40 and set(token_server.auto_tokens) == {t1, t2}
+    upd_page = _updates_body({"version": "1", "update_pending": "9.9.9"}) + _updates_body({"version": "1", "update_restart": "9.9.9"})
+    legal_settings = AppSettings(Path(tempfile.mkdtemp(prefix="zn-legal-")))
+    legal_page = render_page("legal", {"settings": legal_settings})[1]
+    check("new interface: the page has no inline scripts and loads nothing from other sites; every sidebar page has an "
+          "icon; the Linux window helper is valid and never gets the app's own libraries; sign-in links are one-time; "
+          "updates and the first-start notice work without dialogs",
+          no_inline_js and no_outside and icons_ok and helper_ok and env_ok and classic_ok and tokens_ok
+          and "p2p://appupdate/install" in upd_page and "p2p://appupdate/restart" in upd_page
+          and "p2p://legal/accept" in legal_page and DEFAULT_SETTINGS["ui_engine"] == "new",
+          f"{no_inline_js} {no_outside} {icons_ok} {helper_ok} {env_ok} {classic_ok} {tokens_ok}")
+
+    # --- Websites in the new interface: links stay inside the site, pictures/stylesheets come over ZeroNode ---
+    w_host, w_slug = "ab" * 32, "blog-123abc"
+    w_page = web_site_html('<a href="about.html">a</a><a href="../../x/y">up</a><img src="img/a.png" srcset="b.png 2x">'
+                           '<img src="https://evil.example/t.png"><link rel="stylesheet" href="/s.css">'
+                           '<a href="https://example.com">web</a><a href="#top">top</a>', w_host, w_slug, "posts/p.html")
+    check("websites in the new interface: relative links resolve inside the site, pictures and stylesheets are fetched "
+          "over ZeroNode from that site only, outside pictures and escaping links are dropped",
+          f'href="{site_url(w_host, w_slug, "posts/about.html")}"' in w_page and "evil.example" not in w_page
+          and "srcset" not in w_page and "/site?r=1&amp;u=" in w_page and quote(site_url(w_host, w_slug, "posts/img/a.png"), safe="") in w_page
+          and quote(site_url(w_host, w_slug, "s.css"), safe="") in w_page and 'href="#top"' in w_page
+          and web_site_target("../../../../etc", w_host, w_slug, "index.html", False) == ""
+          and web_site_target("https://evil.example/x.png", w_host, w_slug, "", True) == "", w_page[:300])
+
     # --- Updates spread fast; a critical release cuts off older clients until they update ---
     import types
     saved_floor = NETWORK_MIN_VERSION
@@ -32510,6 +36232,42 @@ def run_selftest(args: argparse.Namespace) -> int:
               and "💾 export" in rendered["chat"] and "Link a new device" in more["devices"] and "Laptop" in more["devices"]
               and "zn://link/x/1/y/z" in more["devices"] and "Book a site" in more["routed"] and "beach.jpg" in more["routed"],
               {k: len(v) for k, v in more.items()}.__repr__())
+        # The new interface's side panels and pages: chat details, file details, the group admin panel, settings.
+        pg_item = type("Item", (), {"content_id": "c" * 64, "name": "beach.jpg", "size": 1234, "path": None, "chunk_count": 1})()
+        panels = {
+            "friend": render_page("chatinfo:friend:" + bud, pg_ctx)[1],
+            "group": render_page(f"chatinfo:group:{pg_group.group_id}", pg_ctx)[1],
+            "admin": render_page(f"group:{pg_group.group_id}:admin", pg_ctx)[1],
+            "file": render_page("fileinfo:" + "c" * 64, dict(pg_ctx, shared=[pg_item]))[1],
+            "notify": render_page("settings_notifications", pg_ctx)[1], "files": render_page("settings_files", pg_ctx)[1],
+            "web": render_page("settings_web", pg_ctx)[1], "privacy": render_page("settings_privacy", pg_ctx)[1],
+            "hub": render_page("settings", pg_ctx)[1],
+        }
+        check("new interface: chat and file details, group admin panel, reorganized settings (notifications, files, web)",
+              "Bud" in panels["friend"] and "🖼 All media" in panels["friend"] and "Admin panel" in panels["group"]
+              and "Members" in panels["admin"] and "beach.jpg" in panels["file"] and "Stop sharing" in panels["file"]
+              and "Quiet hours" in panels["notify"] and "Downloads folder" in panels["files"] and "Seeding" in panels["files"]
+              and "Who can reach it" in panels["web"] and "Stealth mode" in panels["privacy"]
+              and "Quiet hours" not in panels["privacy"] and all(f"zn://{i}" in panels["hub"] or i in panels["hub"]
+                                                                  for i, _ in SETTINGS_SECTIONS),
+              {k: len(v) for k, v in panels.items()}.__repr__())
+        # Layout & look (new interface): ready-made looks, accent, the sidebar's order; chat messages know whose they are
+        look_settings = AppSettings(page_root / "look")
+        look_settings.set("nav_order", ["groups_root", "chats", "bogus"])
+        look_settings.set("accent", "violet")
+        look_page = render_page("settings_appearance", dict(pg_ctx, modern=True, settings=look_settings))[1]
+        classic_page = render_page("settings_appearance", dict(pg_ctx, settings=look_settings))[1]
+        order = nav_arrangement(look_settings.get("nav_order"))
+        bubbles = render_chat([{"author_id": "a", "mine": True, "ts": 1.0, "text": "hi"},
+                               {"author_id": "b", "ts": 2.0, "text": "yo"}], pg_ctx, "", "")
+        check("Layout & look: ready-made looks, accent colours, font, bubbles, spacing, sidebar order (new interface only)",
+              "Start from a look" in look_page and all(f"p2p://look/preset/{k}" in look_page for k, *_ in LOOK_PRESETS)
+              and 'class="swatch on"' in look_page and "p2p://set/message_style/bubbles" in look_page
+              and "p2p://look/up/chats" in look_page and "Start from a look" not in classic_page
+              and order[:2] == ["groups_root", "chats"] and sorted(order) == sorted(NAV_ARRANGEABLE)
+              and 'class="msg mine first"' in bubbles and 'class="msg first"' in bubbles
+              and all(set(v) == set(LOOK_KEYS) for *_, v in LOOK_PRESETS),
+              str(len(look_page)))
     finally:
         shutil.rmtree(page_root, ignore_errors=True)
 
@@ -32766,6 +36524,281 @@ def run_selftest(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(gl_root, ignore_errors=True)
 
+    # --- Group channels: only the owner/admins make, change and remove them; messages stay in their channel ---
+    ch_root = Path(tempfile.mkdtemp(prefix="zn-gchan-"))
+    try:
+        owner_id, member_id = "a1" * 32, "b2" * 32
+        trip, news, fake, ghost = "c1" * 32, "c2" * 32, "c3" * 32, "c4" * 32
+        clog = GroupLog(ch_root / "g.log", "9" * 64)
+        mk = lambda pid, author, body, ts: GroupPost(post_id=pid, group_id="9" * 64, kind="chat", author=author, text=body, ts=ts)  # noqa: E731
+        chan = lambda cid, action, name="", who="all": encode_chat_body(  # noqa: E731
+            f"# {name}", op={"kind": "channel", "id": cid, "action": action, "name": name, "topic": "", "who": who})
+        now_ts = time.time()
+        for post in (mk("11" * 32, owner_id, chan(trip, "set", "Trip Planning!"), now_ts - 20),
+                     mk("12" * 32, owner_id, chan(news, "set", "news", "admins"), now_ts - 19),
+                     mk("13" * 32, member_id, chan(fake, "set", "spam"), now_ts - 18),        # a member can't
+                     mk("14" * 32, member_id, "hello everyone", now_ts - 17),                 # #general (no channel)
+                     mk("15" * 32, member_id, encode_chat_body("route ideas", channel=trip), now_ts - 16),
+                     mk("16" * 32, member_id, encode_chat_body("I'm not an admin", channel=news), now_ts - 15),
+                     mk("17" * 32, owner_id, encode_chat_body("Trip is on!", channel=news), now_ts - 14),
+                     mk("18" * 32, member_id, encode_chat_body("early bird", channel=ghost), now_ts - 13),  # unknown yet
+                     mk("19" * 32, owner_id, chan(ghost, "set", "later"), now_ts - 12),
+                     mk("20" * 32, owner_id, chan(ghost, "delete", "later"), now_ts - 11),
+                     mk("21" * 32, owner_id, chan(ghost, "set", "back again"), now_ts - 10)):  # removed stays removed
+            clog.add(post)
+        c_obj = type("G", (), {"group_id": "9" * 64, "owner": owner_id, "admins": []})()
+        c_groups = type("GS", (), {"log": lambda _s, _g: clog})()
+        c_state = group_chat_state(c_obj, c_groups)
+        c_ctx = {"groups": c_groups, "node_id": member_id}
+        texts = {ch: [m["text"] for m in _group_chat_messages(c_obj, c_ctx, ch)] for ch in ("", trip, news, ghost)}
+        old_view = decode_chat_extra(chan(trip, "set", "x")).get("op") is not None and \
+            decode_chat_body(encode_chat_body("route ideas", channel=trip))[0] == "route ideas"
+        check("group channels: only owner/admins make and remove them; each message shows in its channel; "
+              "\"owner & admins write\" channels drop others' messages; removed channels stay removed",
+              [c["name"] for c in c_state["channels"].values()] == ["trip-planning", "news"]
+              and texts[""] == ["hello everyone"] and texts[trip] == ["route ideas"] and texts[news] == ["Trip is on!"]
+              and texts[ghost] == [] and ghost in c_state["removed_channels"] and old_view
+              and group_chat_page(f"group:{'9' * 64}:chat:{trip}") == ("9" * 64, trip)
+              and group_chat_page(f"group:{'9' * 64}:chat") == ("9" * 64, "") and group_chat_page("group:x:chat") is None
+              and clean_channel_name("  #Trip Planning!! ") == "trip-planning",
+              str(texts))
+    finally:
+        shutil.rmtree(ch_root, ignore_errors=True)
+
+    # --- Personal cloud: one folder id per pair of devices (the same on both), the page with devices and conflicts ---
+    cl_root = Path(tempfile.mkdtemp(prefix="zn-cloud-"))
+    try:
+        cl_settings = AppSettings(cl_root)
+        cl_settings.set("my_devices", {"5" * 64: {"name": "Laptop"}})
+        cl_item = {"friend": "5" * 64, "name": "Photos", "path": str(cl_root / "Photos"), "state": "active", "cloud": "ab" * 8,
+                   "index": {"a.jpg": [10, 1, "0" * 64], "budget (conflict Desktop 2026-12-20 1012).ods": [5, 1, "1" * 64]},
+                   "base": {}, "deleted": {}, "synced": time.time()}
+        cl_page = _cloud_body({"settings": cl_settings, "online": {"5" * 64}, "device_name": "Desktop",
+                               "folders": [("cd" * 8, cl_item)]})
+        cl_empty = _cloud_body({"settings": AppSettings(cl_root / "x"), "folders": []})
+        check("personal cloud: devices pair up once (the same folder id on both sides), the page lists devices, folders "
+              "and two-device conflicts with keep both / use this version",
+              cloud_pair_id("ab" * 8, "1" * 64, "2" * 64) == cloud_pair_id("ab" * 8, "2" * 64, "1" * 64)
+              and cloud_pair_id("ab" * 8, "1" * 64, "2" * 64) != cloud_pair_id("cd" * 8, "1" * 64, "2" * 64)
+              and "Laptop" in cl_page and "Photos" in cl_page and "up to date" in cl_page and "p2p://cloud/keep/" in cl_page
+              and "p2p://cloud/use/" in cl_page and "Link your other computer" in cl_empty, "")
+    finally:
+        shutil.rmtree(cl_root, ignore_errors=True)
+
+    # --- Drop links: the page, password, download limit, files sent back, nothing else reachable ---
+    dr_root = Path(tempfile.mkdtemp(prefix="zn-drops-"))
+    try:
+        dr_file = dr_root / "contract.pdf"
+        dr_file.write_bytes(b"%PDF-1.4 hello" * 100)
+        dr_drops = {
+            "a" * 24: {"token": "a" * 24, "name": "contract.pdf", "path": str(dr_file), "size": 1400, "expires": time.time() + 600,
+                       "max": 1, "count": 0, "back": True, "pw": "", "sender": "Mia"},
+            "b" * 24: {"token": "b" * 24, "name": "contract.pdf", "path": str(dr_file), "size": 1400, "expires": time.time() + 600,
+                       "max": -1, "count": 0, "back": False, "pw": hash_drop_password("s3cret"), "sender": ""},
+            "c" * 24: {"token": "c" * 24, "name": "x", "path": str(dr_file), "size": 1, "expires": time.time() - 5, "max": -1,
+                       "count": 0, "back": False, "pw": "", "sender": ""}}
+        dr_back: list[str] = []
+
+        def dr_count(token: str) -> bool:
+            d = dr_drops[token]
+            if d["max"] >= 0 and d["count"] >= d["max"]:
+                return False
+            d["count"] += 1
+            return True
+
+        async def dr_run() -> dict[str, Any]:
+            server = DropServer(dr_drops.get, dr_count, lambda t, path, name: dr_back.append(name), lambda: dr_root / "back")
+            port = await server.start()
+
+            async def http(raw: bytes) -> tuple[int, bytes]:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(raw)
+                await writer.drain()
+                data = await reader.read()
+                writer.close()
+                head, _, body = data.partition(b"\r\n\r\n")
+                return int(head.split(b" ")[1]), body
+
+            get = lambda path: http(f"GET {path} HTTP/1.1\r\nHost: x.onion\r\n\r\n".encode())  # noqa: E731
+            out: dict[str, Any] = {}
+            out["page"] = await get("/drop/" + "a" * 24)
+            out["file1"] = await get("/drop/" + "a" * 24 + "/file")
+            out["file2"] = await get("/drop/" + "a" * 24 + "/file")
+            boundary = "----zn"
+            body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\n\r\n"
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil name.txt\"\r\n"
+                    f"Content-Type: text/plain\r\n\r\nhello back\r\n--{boundary}--\r\n").encode()
+            out["back"] = await http(f"POST /drop/{'a' * 24}/back HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; "
+                                     f"boundary={boundary}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            out["locked"] = await get("/drop/" + "b" * 24 + "/file")
+            wrong = b"password=nope"
+            out["wrong"] = await http(f"POST /drop/{'b' * 24}/unlock HTTP/1.1\r\nHost: x\r\nContent-Length: {len(wrong)}\r\n\r\n".encode() + wrong)
+            right = b"password=s3cret"
+            out["right"] = await http(f"POST /drop/{'b' * 24}/unlock HTTP/1.1\r\nHost: x\r\nContent-Length: {len(right)}\r\n\r\n".encode() + right)
+            key = re.search(rb"/file\?k=([A-Za-z0-9_%-]+)", out["right"][1])
+            out["unlocked"] = await get("/drop/" + "b" * 24 + "/file?k=" + (key.group(1).decode() if key else ""))
+            out["expired"] = await get("/drop/" + "c" * 24)
+            out["other"] = await get("/etc/passwd")
+            out["unknown"] = await get("/drop/" + "z" * 24)
+            await server.stop()
+            return out
+
+        dr = asyncio.run(dr_run())
+        saved = list((dr_root / "back").glob("*"))
+        check("drop links: page without scripts, one download means one, files come back (safe name, on disk), password "
+              "locks the file, expired and unknown links and other paths give nothing",
+              dr["page"][0] == 200 and b"Mia sent you a file" in dr["page"][1] and b"<script" not in dr["page"][1]
+              and dr["file1"] == (200, dr_file.read_bytes()) and dr["file2"][0] == 410
+              and dr["back"][0] == 200 and dr_back == ["evil name.txt"] and len(saved) == 1
+              and saved[0].read_bytes() == b"hello back" and saved[0].parent == dr_root / "back"
+              and dr["locked"][0] == 403 and dr["wrong"][0] == 403 and dr["right"][0] == 200
+              and dr["unlocked"] == (200, dr_file.read_bytes()) and dr["expired"][0] == 410 and dr["other"][0] == 404
+              and dr["unknown"][0] == 410,
+              str({k: v[0] for k, v in dr.items()}) + f" back={dr_back}")
+    finally:
+        shutil.rmtree(dr_root, ignore_errors=True)
+
+    # --- Built-in player: byte ranges (seeking), only playable files, the page and its ▶ links ---
+    pl_root = Path(tempfile.mkdtemp(prefix="zn-player-"))
+    try:
+        pl_file = pl_root / "trip.webm"
+        pl_file.write_bytes(bytes(range(256)) * 40)  # 10240 bytes
+
+        class _PlWriter:
+            def __init__(self) -> None:
+                self.data = bytearray()
+
+            def write(self, chunk: bytes) -> None:
+                self.data.extend(chunk)
+
+            async def drain(self) -> None:
+                return None
+
+        pl_server = WebServer(WebBackend(), "127.0.0.1", 0)
+        pl_out = {}
+        for label, rng in (("all", ""), ("mid", "bytes=100-199"), ("open", "bytes=10200-"), ("tail", "bytes=-40"),
+                           ("bad", "bytes=99999-")):
+            pl_writer = _PlWriter()
+            asyncio.run(pl_server._send_media(pl_writer, pl_file, rng))
+            head, _, body = bytes(pl_writer.data).partition(b"\r\n\r\n")
+            pl_out[label] = (head.split(b"\r\n")[0].decode(), len(body), body[:2])
+        pl_item = type("Item", (), {"content_id": "f" * 64, "name": "trip.webm", "size": 10240, "path": str(pl_file)})()
+        pl_ctx = {"shared": [pl_item], "transfers": [], "group_shared": []}
+        pl_modern = _player_body("f" * 64, dict(pl_ctx, modern=True))[1]
+        pl_classic = _player_body("f" * 64, pl_ctx)[1]
+        check("built-in player: streams with byte ranges (jumping works), refuses ranges past the end, plays only media; "
+              "the page has the player in the new interface and \"open in my player\" everywhere",
+              pl_out["all"][:2] == ("HTTP/1.1 200 OK", 10240) and pl_out["mid"] == ("HTTP/1.1 206 Partial Content", 100, bytes([100, 101]))
+              and pl_out["open"][:2] == ("HTTP/1.1 206 Partial Content", 40) and pl_out["tail"][:2] == ("HTTP/1.1 206 Partial Content", 40)
+              and pl_out["bad"][0].startswith("HTTP/1.1 416") and media_kind("a.mp3") == "audio" and media_kind("a.mkv") == ""
+              and "<!--zn-player:video:" + "f" * 64 + "-->" in pl_modern and "zn-player" not in pl_classic
+              and "p2p://open/" + "f" * 64 in pl_classic and "media-src 'self'" in pl_server._head(200, "text/html", 0, frame=True).decode(),
+              str(pl_out))
+    finally:
+        shutil.rmtree(pl_root, ignore_errors=True)
+
+    # --- Send later & reminders: the quick times, the banner, Mentions shows what's coming and what rang ---
+    sc_now = datetime(2026, 12, 19, 18, 10)  # a Saturday evening
+    sc_choices = schedule_choices(sc_now)
+    sc_root = Path(tempfile.mkdtemp(prefix="zn-sched-"))
+    try:
+        sc_settings = AppSettings(sc_root)
+        sc_settings.set("scheduled", [{"id": "s1", "chat": "friend:" + "5" * 64, "channel": "", "text": "see you",
+                                       "at": time.time() + 3600, "made": 0}])
+        sc_settings.set("my_reminders", [{"id": "r1", "page": "friend:" + "5" * 64, "chat_name": "Bud", "text": "bring tent",
+                                          "at": time.time() + 7200}])
+        sc_banner, sc_count = scheduled_block("friend:" + "5" * 64, "", {"settings": sc_settings})
+        sc_inbox = _inbox_body({"settings": sc_settings, "friends": None, "inbox_seen": 0, "inbox": [
+            {"id": "rem:r0", "kind": "reminder", "why": "reminder", "page": "friend:" + "5" * 64, "group_name": "Bud",
+             "text": "call mum", "ts": time.time(), "at": time.time(), "author": ""}]})
+        check("send later & reminders: quick times (1 h, 3 h, tonight, tomorrow, Monday), a typed time, the banner with "
+              "send now/edit/cancel, Mentions lists what's coming and the reminders that rang",
+              [label for _ts, label in sc_choices] == ["In 1 hour", "In 3 hours", "Tonight at 20:00", "Tomorrow at 08:00",
+                                                        "Monday at 09:00"]
+              and datetime.fromtimestamp(sc_choices[-1][0]) == datetime(2026, 12, 21, 9, 0)
+              and parse_when("2026-12-24T18:30") == datetime(2026, 12, 24, 18, 30).timestamp() and parse_when("soon") is None
+              and sc_count == 1 and "p2p://sched/now/s1" in sc_banner and "p2p://sched/cancel/s1" in sc_banner
+              and "Coming up" in sc_inbox and "bring tent" in sc_inbox and "see you" in sc_inbox and "call mum" in sc_inbox
+              and when_label(time.time()).startswith("today"),
+              str([label for _ts, label in sc_choices]))
+    finally:
+        shutil.rmtree(sc_root, ignore_errors=True)
+
+    # --- Link previews: the right card per link; web previews only when allowed; nothing loads from the page ---
+    lp_wanted: list[str] = []
+    lp_site = site_url("4" * 64, "blog-abc123", "post.html")
+    lp_web, lp_done = "https://example.org/a?x=1&y=2", "https://example.net/news"
+    lp_ctx = {"node_id": "4" * 64, "sites": [{"slug": "blog-abc123", "name": "My blog"}], "remote_sites": [],
+              "previews": {lp_done: {"title": "Big news", "desc": "Things happened", "site": "Example"}},
+              "web_previews": False, "want_preview": lp_wanted.append}
+    lp_text = f"look {lp_site}, and {lp_web}. also {lp_done} — {contact_link('a' * 56, name='Mia')}"
+    lp_html = "".join(render_chat([{"author_id": "b", "ts": 1.0, "text": part}], lp_ctx, "", "")
+                      for part in (f"look {lp_site}, and {lp_web}.", f"also {lp_done} — {contact_link('a' * 56, name='Mia')}"))
+    lp_meta = parse_preview_html(b'<html><head><title>T &amp; T</title><meta property="og:description" '
+                                 b'content="Desc &lt;b&gt;bold&lt;/b&gt;"><script>alert(1)</script></head></html>')
+    check("link previews: zn:// site, contact and web cards; web previews wait for a click unless turned on; "
+          "page text only (tags and scripts dropped); links are clickable",
+          chat_links(lp_text) == [lp_site, lp_web, lp_done, contact_link("a" * 56, name="Mia")]
+          and "My blog" in lp_html and "Big news" in lp_html and "Preview through Tor" in lp_html
+          and "ZeroNode contact" in lp_html and "Mia" in lp_html and lp_wanted == [lp_site]
+          and f'<a href="{html_escape(lp_web)}">' in lp_html
+          and lp_meta == {"title": "T & T", "desc": "Desc bold", "site": ""}
+          and "Getting a preview" in render_chat([{"author_id": "b", "ts": 1.0, "text": lp_web}],
+                                                 dict(lp_ctx, web_previews=True), "", ""),
+          str(lp_wanted))
+
+    # --- Group roles: rights by role, checked at the time; managers only below themselves ---
+    rl_root = Path(tempfile.mkdtemp(prefix="zn-groles-"))
+    try:
+        own, lead, mem = "a1" * 32, "b2" * 32, "c3" * 32
+        leaders, helpers, sneaky, high = "d1" * 32, "d2" * 32, "d3" * 32, "d4" * 32
+        rlog = GroupLog(rl_root / "g.log", "9" * 64)
+        mk = lambda pid, author, body, ts: GroupPost(post_id=pid, group_id="9" * 64, kind="chat", author=author, text=body, ts=ts)  # noqa: E731
+        role_op = lambda **op: encode_chat_body("🛡", op=dict(op, kind="role"))  # noqa: E731
+        chan_op = lambda cid, name: encode_chat_body("", op={"kind": "channel", "id": cid, "action": "set", "name": name})  # noqa: E731
+        att = {"content_id": "e" * 64, "name": "a.jpg", "size": 5}
+        t = time.time() - 100
+        for post in (
+                mk("31" * 32, own, role_op(id=leaders, action="set", name="Leaders", rank=5, color="#4ADE80",
+                                           perms=["delete", "channels", "roles", "kick"]), t + 1),
+                mk("32" * 32, own, role_op(id=leaders, action="assign", who=lead), t + 2),
+                mk("33" * 32, mem, encode_chat_body("early photo", att), t + 3),
+                mk("34" * 32, own, role_op(id=EVERYONE_ROLE, action="set", name="", rank=0, perms=["send", "react"]), t + 4),
+                mk("35" * 32, mem, encode_chat_body("late photo", att), t + 5),
+                mk("36" * 32, lead, chan_op("e1" * 32, "leaders-made"), t + 6),
+                mk("37" * 32, mem, chan_op("e2" * 32, "member-made"), t + 7),
+                mk("38" * 32, own, "owner's words", t + 8),
+                mk("39" * 32, lead, encode_chat_body("", op={"kind": "delete", "id": "33" * 32}), t + 9),
+                mk("40" * 32, lead, encode_chat_body("", op={"kind": "delete", "id": "38" * 32}), t + 10),
+                mk("41" * 32, lead, role_op(id=high, action="set", name="Above me", rank=10, perms=[]), t + 11),
+                mk("42" * 32, lead, role_op(id=sneaky, action="set", name="Banners", rank=1, perms=["ban"]), t + 12),
+                mk("43" * 32, lead, role_op(id=helpers, action="set", name="Helpers", rank=1, perms=["delete"]), t + 13),
+                mk("44" * 32, lead, role_op(id=helpers, action="assign", who=mem), t + 14),
+                mk("45" * 32, lead, role_op(id=leaders, action="assign", who=mem), t + 15),   # same rank as theirs: no
+                mk("46" * 32, mem, encode_chat_body("", op={"kind": "delete", "id": "36" * 32}), t + 16),  # it's an op, not a msg
+                mk("47" * 32, own, role_op(id=EVERYONE_ROLE, action="assign", who=lead), t + 17),
+                mk("48" * 32, lead, chan_op("e3" * 32, "too-late"), t + 18)):
+            rlog.add(post)
+        r_obj = type("G", (), {"group_id": "9" * 64, "owner": own, "admins": []})()
+        r_groups = type("GS", (), {"log": lambda _s, _g: rlog})()
+        r_state = group_chat_state(r_obj, r_groups)
+        r_msgs = {m["id"]: m for m in _group_chat_messages(r_obj, {"groups": r_groups, "node_id": own}, None)}
+        r_book = r_state["book"]
+        check("group roles: rights by role at the time they act; a manager only makes and hands out roles below their "
+              "own with rights they have; taking a role away doesn't undo what was done with it",
+              list(r_state["roles"]) == [leaders, helpers] and r_state["assigned"] == {mem: helpers}
+              and [c["name"] for c in r_state["channels"].values()] == ["leaders-made"]
+              and r_msgs["33" * 32].get("deleted") and not r_msgs["38" * 32].get("deleted")
+              and r_msgs["35" * 32]["attach"] is None and r_msgs["35" * 32].get("moderated")
+              and set(r_state["everyone"]) == {"send", "react"}
+              and r_book.can(mem, "delete") and not r_book.can(mem, "delete", t + 13.5) and not r_book.can(lead, "channels")
+              and r_book.can(lead, "channels", t + 6) and r_book.rank(own) > r_book.rank(mem)
+              and not role_may_govern(r_obj, r_groups, lead, "kick", mem)       # lost the role
+              and not role_may_govern(r_obj, r_groups, mem, "kick", own)
+              and r_msgs["33" * 32].get("deleted"), str([list(r_state["roles"]), r_state["assigned"]]))
+    finally:
+        shutil.rmtree(rl_root, ignore_errors=True)
+
     # --- Group ownership hand-over: only the current owner can pass it on ---
     _HP = type("HP", (), {"__init__": lambda s_, author, target, ts: s_.__dict__.update(
         author=author, ts=ts, text=encode_chat_body("", op={"kind": "owner", "id": target}))})
@@ -32880,6 +36913,7 @@ def render_icon_ico(sizes: tuple[int, ...] = (256, 48, 32, 16)) -> bytes:
 
 REQUIRED_PACKAGES = ("cryptography>=41", "blake3>=0.3", "tkinterweb>=4.0", "Pillow>=11.0",
                      "pystray>=0.19; sys_platform == 'win32'",  # tray icon on Windows only
+                     "pywebview>=5.0; sys_platform == 'win32'",  # the new interface's window (Edge WebView2)
                      "tkinterdnd2>=0.4")  # drag & drop (optional: never counted as missing)
 PRIVATE_ENV_DIR = "python-env"
 _SETUP_GUARD_ENV = "ZERONODE_SETUP_REEXEC"
@@ -33091,6 +37125,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "add --tor to run it through real Tor (slow).")
     parser.add_argument("--tor", dest="live_tor", action="store_true", help="--live-test: go through real Tor.")
     parser.add_argument("--headless-node", action="store_true", help=argparse.SUPPRESS)  # used by --live-test
+    parser.add_argument("--classic", action="store_true",
+                        help="use the classic window instead of the new interface (also: Settings → Appearance → Window)")
     parser.add_argument("--server", action="store_true",
                         help="run without a window, always on, used through the web interface (see install-server.sh)")
     parser.add_argument("--web-setup", action="store_true",
@@ -33216,7 +37252,8 @@ def run_ui_smoke(args: argparse.Namespace) -> int:
                      f"media:group:{group.group_id}",
                      "home", "chats", "sites", f"site:{site['slug']}", "friends", "settings_privacy",
                      "settings_network", "settings_appearance", "search:zebras", "directory", "settings_doctor",
-                     "settings_usage", "settings_identity"):
+                     "settings_usage", "settings_identity", "settings_notifications", "settings_files", "settings_web",
+                     f"chatinfo:friend:{friend}", f"chatinfo:group:{group.group_id}", f"group:{group.group_id}:admin"):
             app._load_page(page)
             yield
         _smoke_step(steps, "home/chats/websites/settings pages")
@@ -33359,7 +37396,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     gui_mode = not (args.selftest or args.release_keygen or args.release_sign or args.make_package or args.install_tor
                     or args.live_test or args.headless_node or args.fuzz or args.server or args.web_setup)
     # (--ui-smoke is GUI mode too: it needs Tk and the web view.)
-    if gui_mode:
+    engine = ""
+    if gui_mode and not (args.ui_smoke or args.classic):
+        engine = desktop_window_engine()  # the new interface in a native window, if this computer can show it
+    if gui_mode and not engine:
         code = ensure_tk(raw_argv)
         if code is not None:
             return code
@@ -33410,6 +37450,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Done. ZeroNode will start this Tor automatically — no separate Tor install needed.")
         return 0
 
+    if engine:
+        if signal_running_instance(ZERONODE_HOME):
+            print(f"{APP_NAME} is already running — its window was brought to the front.", flush=True)
+            return 0
+        if not ensure_vault_unlocked(gui=TK_AVAILABLE):
+            print("ZeroNode is locked: the profile password is needed (or set ZERONODE_PASSWORD).", file=sys.stderr)
+            return 3
+        with contextlib.suppress(Exception):
+            if AppSettings(ZERONODE_HOME).get("ui_engine") == "classic":
+                engine = ""
+        if engine:
+            MIGRATION_NOTES.extend(migrate_profile(ZERONODE_BASE_HOME))
+            return run_desktop(args, engine)
     if not TK_AVAILABLE:
         print(
             "ERROR: tkinter is not available on this Python installation.\n"

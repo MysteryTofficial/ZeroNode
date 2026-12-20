@@ -14,6 +14,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -102,22 +103,50 @@ def ensure_tls_certificate(folder: Path) -> tuple[Path, Path, str]:
 
 
 # -- the server ---------------------------------------------------------------------------------------------------
+# What the built-in player plays (with the codecs the system's web view already has). Everything else opens in the
+# person's own player.
+MEDIA_MIME = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".ogv": "video/ogg",
+              ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
+              ".oga": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav"}
+
+
 class WebBackend:
     """What the web server needs from the app. Every method may be called from the asyncio thread; the app runs the
     real work on its own UI thread."""
 
     async def page(self, iid: str) -> dict[str, Any]: ...            # {"iid","title","html","digest","composer"}
     async def view_html(self, iid: str) -> str: ...                   # the page itself (a document for the frame)
-    async def click(self, iid: str, url: str, answers: list[Any]) -> dict[str, Any]: ...
-    async def address(self, iid: str, text: str, answers: list[Any]) -> dict[str, Any]: ...
-    async def send(self, iid: str, text: str, upload: str) -> dict[str, Any]: ...
+    # local=True: the desktop app's own window (signed in with a one-time token): it may hand over file paths from the
+    # system's file dialogs and open files on this computer.
+    async def click(self, iid: str, url: str, answers: list[Any], local: bool = False) -> dict[str, Any]: ...
+    async def address(self, iid: str, text: str, answers: list[Any], local: bool = False) -> dict[str, Any]: ...
+    async def send(self, iid: str, text: str, upload: str, path: str = "", local: bool = False,
+                   at: float = 0.0) -> dict[str, Any]: ...
     async def state(self) -> dict[str, Any]: ...
+    async def quit(self) -> None: ...
+    async def conversations(self) -> list[dict[str, Any]]: ...
+    async def site(self, url: str, resource: bool, local: bool = False) -> tuple[int, str, bytes, str]: ...
     def resource(self, kind: str, key: str) -> Optional[bytes]: ...  # png for /res/<kind>/<key>
     def file_path(self, content_id: str) -> Optional[Path]: ...
     def upload_dir(self) -> Path: ...
     def password_hash(self) -> str: ...
     def nav_items(self) -> list[dict[str, str]]: ...
     def info(self) -> dict[str, Any]: ...
+
+    def can_pick(self) -> bool:
+        return False
+
+    def icon_png(self, size: int) -> Optional[bytes]:
+        return None
+
+    def media_path(self, content_id: str) -> Optional[Path]:
+        return None
+
+    async def watch(self, cid: str, update: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        return {}
+
+    async def pick(self, kind: str, initial: str) -> Optional[list[str]]:
+        return None
     def log(self, tag: str, message: str) -> None: ...
 
 
@@ -131,6 +160,15 @@ class WebServer:
         self.failures: dict[str, list[float]] = {}
         self.downloads: dict[str, tuple[Path, str, float]] = {}   # token -> (file, name, expires)
         self.uploads: dict[str, tuple[Path, float]] = {}          # token -> (file, when)
+        self.auto_tokens: dict[str, float] = {}                   # one-time sign-in for the desktop window
+
+    def issue_auto_token(self) -> str:
+        """A one-time, 2-minute sign-in token for the app's own window (only on a this-computer-only server)."""
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        self.auto_tokens = {t: e for t, e in self.auto_tokens.items() if e > now}
+        self.auto_tokens[token] = now + 120
+        return token
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self._client, self.host, self.port, ssl=self.tls,
@@ -186,13 +224,32 @@ class WebServer:
         session = self._session(headers)
 
         # Public: the login page and its files.
-        if method == "GET" and path in ("/app.css", "/app.js", "/login.js"):
+        if method == "GET" and path in ("/app.css", "/app.js", "/login.js", "/page.css"):
             from . import webui_assets as assets
-            body = {"/app.css": assets.APP_CSS, "/app.js": assets.APP_JS, "/login.js": assets.LOGIN_JS}[path]
+            body = {"/app.css": assets.APP_CSS, "/app.js": assets.APP_JS, "/login.js": assets.LOGIN_JS,
+                    "/page.css": assets.PAGE_CSS}[path]
             return await self._send(writer, 200, body.encode("utf-8"),
                                     "text/css" if path.endswith(".css") else "text/javascript")
+        if method == "GET" and path in ("/manifest.webmanifest", "/sw.js"):  # installing it on a phone (nothing secret)
+            from . import webui_assets as assets
+            if path == "/sw.js":
+                return await self._send(writer, 200, assets.SERVICE_WORKER_JS.encode("utf-8"), "text/javascript")
+            return await self._send(writer, 200, assets.MANIFEST_JSON.encode("utf-8"), "application/manifest+json")
+        if method == "GET" and path in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"):
+            png = self.backend.icon_png({"/icon-192.png": 192, "/icon-512.png": 512}.get(path, 180))
+            if png is None:
+                return await self._send(writer, 404, b"", "text/plain")
+            return await self._send(writer, 200, png, "image/png", cache=True)
         if method == "POST" and path == "/api/login":
             return await self._login(reader, writer, headers, peer, length)
+        if method == "GET" and path == "/" and _q(query, "auto"):
+            expires = self.auto_tokens.pop(_q(query, "auto"), 0.0)
+            if expires < time.time() or self.host not in ("127.0.0.1", "::1", "localhost"):
+                return await self._send(writer, 403, b"This sign-in link was already used or has expired.", "text/plain")
+            token = secrets.token_urlsafe(32)
+            self.sessions[token] = {"id": token, "csrf": secrets.token_urlsafe(24), "seen": time.time(), "local": True}
+            return await self._send(writer, 302, b"", "text/plain", extra=[
+                ("Location", "/"), ("Set-Cookie", f"zn_s={token}; Path=/; HttpOnly; SameSite=Strict")])
         if method == "GET" and path == "/":
             from . import webui_assets as assets
             page = assets.APP_HTML if session else assets.LOGIN_HTML
@@ -201,6 +258,11 @@ class WebServer:
             return await self._send(writer, 200, page.encode("utf-8"), "text/html; charset=utf-8")
         if session is None:
             return await self._send(writer, 401, b'{"error":"login"}', "application/json")
+        if method == "POST" and path == "/api/clienterror" and 0 < length <= 4096:
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                message = str(json.loads((await reader.readexactly(length)).decode("utf-8")).get("message", ""))[:600]
+                self.backend.log("err", f"Interface error (please report it): {message}")
+            return await self._send(writer, 204, b"", "text/plain")
 
         # Signed in. Every change needs the CSRF header (a page elsewhere can't make your browser do things here).
         if method == "POST" and not hmac.compare_digest(headers.get("x-zn-csrf", ""), session["csrf"]):
@@ -220,8 +282,24 @@ class WebServer:
         if not isinstance(data, dict):
             data = {}
         result: Any
+        local = bool(session.get("local"))
         if method == "GET" and path == "/api/session":
-            result = dict(self.backend.info(), csrf=session["csrf"], nav=self.backend.nav_items())
+            result = dict(self.backend.info(), csrf=session["csrf"], nav=self.backend.nav_items(), local=local,
+                          pick=local and self.backend.can_pick())
+        elif method == "POST" and path == "/api/pick" and local:  # the app's own window: the system's file dialog
+            paths = await self.backend.pick(str(data.get("kind", "")), str(data.get("initial", "")))
+            result = {"unsupported": True} if paths is None else {"paths": paths}
+        elif method == "GET" and path == "/api/watch":
+            result = await self.backend.watch(_q(query, "cid"))
+        elif method == "POST" and path == "/api/watch":
+            result = await self.backend.watch(str(data.get("cid", "")), data)
+        elif method == "GET" and path == "/api/conversations":
+            result = {"items": await self.backend.conversations()}
+        elif method == "GET" and path == "/api/nav":
+            result = {"nav": self.backend.nav_items()}
+        elif method == "POST" and path == "/api/quit" and local:
+            await self.backend.quit()
+            result = {"ok": True}
         elif method == "POST" and path == "/api/logout":
             self.sessions.pop(session["id"], None)
             return await self._send(writer, 200, b"{}", "application/json",
@@ -232,20 +310,29 @@ class WebServer:
                 result = {"same": True, "digest": result.get("digest"), "unread": result.get("unread")}
             else:
                 result.pop("html", None)  # the page itself loads into the frame from /view
+        elif method == "GET" and path == "/site":  # a ZeroNode website (its pages, pictures and stylesheets)
+            status, ctype, body, location = await self.backend.site(_q(query, "u"), _q(query, "r") == "1", local)
+            if location:
+                return await self._send(writer, 302, b"", "text/plain", extra=[("Location", location)])
+            return await self._send(writer, status, body, ctype, frame=True, cache=_q(query, "r") == "1")
         elif method == "GET" and path == "/view":
             html = await self.backend.view_html(_q(query, "iid") or "home")
             return await self._send(writer, 200, html.encode("utf-8"), "text/html; charset=utf-8", frame=True)
         elif method == "POST" and path == "/api/click":
             result = await self.backend.click(str(data.get("iid", "home")), str(data.get("url", "")),
-                                              list(data.get("answers") or []))
+                                              list(data.get("answers") or []), local)
         elif method == "POST" and path == "/api/address":
             result = await self.backend.address(str(data.get("iid", "home")), str(data.get("text", "")),
-                                                list(data.get("answers") or []))
+                                                list(data.get("answers") or []), local)
         elif method == "POST" and path == "/api/send":
+            try:
+                at = float(data.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
             result = await self.backend.send(str(data.get("iid", "")), str(data.get("text", "")),
-                                             str(data.get("upload", "")))
+                                             str(data.get("upload", "")), str(data.get("path", "")), local, at)
         elif method == "GET" and path == "/api/state":
-            result = await self.backend.state()
+            result = dict(await self.backend.state(), local=local)
         elif method == "GET" and path.startswith("/res/"):
             parts = path.split("/")
             png = self.backend.resource(parts[2], parts[3]) if len(parts) == 4 else None
@@ -257,6 +344,11 @@ class WebServer:
             if file_path is None:
                 return await self._send(writer, 404, b"not here (download it first)", "text/plain")
             return await self._send_file(writer, file_path, file_path.name)
+        elif method == "GET" and path.startswith("/api/media/"):  # the player: a file on this computer, seekable
+            media_path = self.backend.media_path(path[len("/api/media/"):])
+            if media_path is None:
+                return await self._send(writer, 404, b"not playable here", "text/plain")
+            return await self._send_media(writer, media_path, headers.get("range", ""))
         elif method == "GET" and path.startswith("/api/dl/"):
             entry = self.downloads.get(path[len("/api/dl/"):])
             if entry is None or entry[2] < time.time() or not entry[0].is_file():
@@ -356,14 +448,43 @@ class WebServer:
                 writer.write(chunk)
                 await writer.drain()
 
+    async def _send_media(self, writer: asyncio.StreamWriter, path: Path, range_header: str) -> None:
+        """Audio and video for the built-in player — with byte ranges, so it can jump anywhere."""
+        size = path.stat().st_size
+        ctype = MEDIA_MIME.get(path.suffix.lower(), "application/octet-stream")
+        start, end, status = 0, size - 1, 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match and size:
+            first, last = match.group(1), match.group(2)
+            if first:
+                start, end = int(first), min(int(last), size - 1) if last else size - 1
+            elif last:  # the last N bytes
+                start = max(0, size - int(last))
+            if start > end or start >= size:
+                return await self._send(writer, 416, b"", "text/plain", extra=[("Content-Range", f"bytes */{size}")])
+            status = 206
+        extra = [("Accept-Ranges", "bytes")] + ([("Content-Range", f"bytes {start}-{end}/{size}")] if status == 206 else [])
+        writer.write(self._head(status, ctype, end - start + 1 if size else 0, extra))
+        with path.open("rb") as handle:
+            handle.seek(start)
+            remaining = end - start + 1 if size else 0
+            while remaining > 0:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                writer.write(chunk)
+                await writer.drain()
+
     def _head(self, status: int, ctype: str, length: int, extra: Any = (), frame: bool = False,
               cache: bool = False) -> bytes:
-        reason = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 413: "Too Large",
+        reason = {200: "OK", 204: "No Content", 206: "Partial Content", 416: "Range Not Satisfiable", 302: "Found", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 413: "Too Large",
                   421: "Misdirected", 429: "Too Many Requests"}.get(status, "OK")
-        csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; "
-               "form-action 'none'; frame-ancestors 'self'" if frame else
+        csp = ("default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
+               "base-uri 'none'; form-action 'none'; frame-ancestors 'self'" if frame else
                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-               "connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+               "connect-src 'self'; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; "
+               "base-uri 'none'; frame-ancestors 'none'")
         rows = [f"HTTP/1.1 {status} {reason}", f"Content-Type: {ctype}", f"Content-Length: {length}",
                 "Connection: close", "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer",
                 f"Content-Security-Policy: {csp}", "X-Frame-Options: SAMEORIGIN",

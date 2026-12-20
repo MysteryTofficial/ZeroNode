@@ -5,3 +5,4 @@ Pillow>=11.0
 pystray>=0.19; sys_platform == 'win32'
 certifi>=2024.2.2           # trusted HTTPS authorities for the app builds (Linux distros keep theirs in different places)
 tkinterdnd2>=0.4             # drag & drop files onto the window (optional: without it, everything else works)
+pywebview>=5.0; sys_platform == 'win32'  # the new interface's window on Windows (Edge WebView2); Linux uses the system's WebKitGTK

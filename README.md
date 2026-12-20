@@ -185,7 +185,7 @@ Each instance runs its own Tor and gets its own onion address; connect B to A's 
 
 ### Web interface and home server
 
-Any ZeroNode can be used from a browser: **Settings → Appearance & system → 🌐 Web interface** (off by default,
+Any ZeroNode can be used from a browser: **Settings → 🖥 Web interface** (off by default,
 always password-protected). *This computer only* serves `http://127.0.0.1:8765`; *home network* serves HTTPS with a
 certificate ZeroNode makes itself (the browser warns once — compare the fingerprint shown in the settings).
 
@@ -274,7 +274,7 @@ previews) and are imported by it. Start ZeroNode with `zeronode.py` as before.
 - A website is published by your ZeroNode identity: visitors see which node hosts it (that's how they reach it),
   just like they see who sends them a file. Use a separate profile (`ZERONODE_HOME=…`) for a site you don't want
   tied to your usual identity.
-- Without a password (Settings → Privacy & Tor), data on disk is protected by file permissions only; with one,
+- Without a password (Settings → Privacy & safety), data on disk is protected by file permissions only; with one,
   downloads and shared files are still stored unencrypted — use full-disk encryption too.
 - Mailbox holders (your friends) see who leaves a message for whom and when — not the content.
 - Voice messages and notifications use the operating system's audio/notification tools (no network).

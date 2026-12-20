@@ -182,6 +182,8 @@ def pyinstaller(zn, onefile: bool, tor: Path | None) -> Path:
         cmd += ["--collect-submodules", "pystray"]  # tray icon (Windows only; picks its backend at run time)
     if importlib.util.find_spec("certifi") is not None:
         cmd += ["--collect-data", "certifi"]  # trusted HTTPS authorities (a Linux app can't rely on one system path)
+    if sys.platform == "win32" and importlib.util.find_spec("webview") is not None:
+        cmd += ["--collect-all", "webview"]  # the new interface's window (Edge WebView2 + its .NET bridge)
     if importlib.util.find_spec("tkinterdnd2") is not None:
         cmd += ["--collect-all", "tkinterdnd2"]  # drag & drop (the tkdnd Tcl extension for each system)
     for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):  # the GPL text and third-party licenses travel with the app
