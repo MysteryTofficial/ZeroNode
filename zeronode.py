@@ -35883,8 +35883,13 @@ def run_selftest(args: argparse.Namespace) -> int:
     saved_env = dict(os.environ)
     try:
         os.environ.update(LD_LIBRARY_PATH="/tmp/_MEIxyz", _MEIPASS2="/tmp/_MEIxyz", PYTHONHOME="/x", APPDIR="/tmp/.mount")
+        # (an app build keeps the person's own library path as LD_LIBRARY_PATH_ORIG — CI runners have one — and the
+        # system's program gets exactly that back; without one it gets none. Never the app's own folder.)
+        os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
         child = system_child_env()
         env_ok = not any(k in child for k in ("LD_LIBRARY_PATH", "_MEIPASS2", "PYTHONHOME", "APPDIR", "PYINSTALLER_RESET_ENVIRONMENT"))
+        os.environ["LD_LIBRARY_PATH_ORIG"] = "/usr/lib/your-own"
+        env_ok = env_ok and system_child_env().get("LD_LIBRARY_PATH") == "/usr/lib/your-own"
         os.environ["ZERONODE_CLASSIC_UI"] = "1"
         classic_ok = desktop_window_engine() == ""
     finally:
