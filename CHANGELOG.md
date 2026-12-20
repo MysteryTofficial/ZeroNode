@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 8.2.0-alpha
 
 - **New interface (step 1 of the redesign):** the desktop app now opens in a modern window — the same interface as
   the web interface (Windows: Edge WebView2; Linux: the system's GTK + WebKitGTK). New sidebar with icons (collapses
