@@ -1,5 +1,10 @@
 # Changelog
 
+## 8.3.1-alpha
+
+- Fix (Windows): of two group posts made within the same 16 ms, the second was lost.
+- 8.3.0-alpha was never released (its Windows build failed the self-test); everything listed there is in this version.
+
 ## 8.3.0-alpha
 
 - **Security — a removed group member can't come back with a new identity:** kick and ban now change the group's key by

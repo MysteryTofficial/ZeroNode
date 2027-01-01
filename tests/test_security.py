@@ -364,3 +364,16 @@ def test_many_passwords_at_once_hit_the_limit():
             await server.stop()
 
     asyncio.run(scenario())
+
+
+# -- clocks that stand still (Windows: up to 16 ms) -------------------------------------------------------------------
+def test_two_posts_in_the_same_clock_tick_both_arrive(tmp_path, monkeypatch):
+    groups, me = zn.GroupManager(tmp_path), zn.generate_identity()
+    gid = groups.create_group("Club", owner=me.node_id).group_id
+    now = time.time()
+    monkeypatch.setattr(zn.time, "time", lambda: now)
+    posts = [groups.make_post(me, gid, "chat", text) for text in ("first", "second", "third")]
+    assert len({p["id"] for p in posts}) == 3  # the id also picks the encryption key: never one for two texts
+    assert [p.text for p in sorted(groups.log(gid).posts("chat"), key=lambda p: p.ts)] == ["first", "second", "third"]
+    monkeypatch.setattr(zn.time, "time", lambda: now - 3600)  # the clock was set back: follow it
+    assert groups.make_post(me, gid, "chat", "later")["ts"] == now - 3600

@@ -159,7 +159,7 @@ except (Exception, SystemExit) as _tkweb_err:  # pragma: no cover - env dependen
 # Application constants
 # ---------------------------------------------------------------------------
 
-__version__ = "8.3.0-alpha"
+__version__ = "8.3.1-alpha"
 
 APP_NAME = "ZeroNode"
 APP_TITLE = f"{APP_NAME} — v{__version__}"
@@ -1151,6 +1151,23 @@ def _group_post_id(base: dict[str, Any]) -> str:
     return blake3_hex(b"ZeroNode-Post:" + canonical_json(base).encode("utf-8"))
 
 
+_last_post_ts = 0.0
+_post_ts_lock = threading.Lock()
+
+
+def _next_post_ts() -> float:
+    """The time for a new post or group change, never the same twice. A post's id (and with it its encryption key)
+    comes from its time, and of two changes only the newer one counts — but Windows' clock can stand still for 16 ms:
+    the second of two quick posts was lost as a duplicate."""
+    global _last_post_ts
+    with _post_ts_lock:
+        now = time.time()
+        if 0 <= _last_post_ts - now < 1.0:  # (further ahead: the clock was set back — follow it)
+            now = _last_post_ts + 0.00001
+        _last_post_ts = now
+        return now
+
+
 def build_group_post(
     identity: Any,
     group: "GroupRecord",
@@ -1170,7 +1187,7 @@ def build_group_post(
         "kind": kind,
         "author": getattr(identity, "node_id", "") or node_id_from_ed(getattr(identity, "ed_public_raw", b"")),
         "ed": getattr(identity, "ed_public_raw", b"").hex(),
-        "ts": time.time(),
+        "ts": _next_post_ts(),
         "title": str(title)[:GROUP_POST_MAX_TITLE],
         "meta": normalize_post_meta(meta),
     }
@@ -1267,7 +1284,7 @@ def build_group_policy(identity: Any, group: "GroupRecord", policy: str) -> Opti
         "author": getattr(identity, "node_id", "") or node_id_from_ed(getattr(identity, "ed_public_raw", b"")),
         "ed": getattr(identity, "ed_public_raw", b"").hex(),
         "policy": policy,
-        "ts": time.time(),
+        "ts": _next_post_ts(),
     }
     base["sig"] = sign_receipt(identity, base)
     return base
@@ -1307,7 +1324,7 @@ def build_group_governance(
         "author": getattr(identity, "node_id", "") or node_id_from_ed(getattr(identity, "ed_public_raw", b"")),
         "ed": getattr(identity, "ed_public_raw", b"").hex(),
         "epoch": group.secret_epoch,
-        "ts": time.time(),
+        "ts": _next_post_ts(),
     }
     if value is not None:
         base["value"] = value
@@ -38393,14 +38410,17 @@ def run_selftest(args: argparse.Namespace) -> int:
           "falls back to the group's page)", last_ok, f"{remembered} {removed} {general}")
 
     # --- Open / show in folder: the system's opener, started cleanly and checked ---
+    # (Linux and macOS paths can only be checked where paths look like that — on Windows, its own command is)
+    posix = os.name != "nt"
     plan_linux = system_open_plan("/home/u/My Files/a b.png", True, "linux", lambda t: "/usr/bin/" + t)
     plan_plain = system_open_plan("/home/u/a.pdf", False, "linux", lambda t: "/usr/bin/" + t if t == "xdg-open" else None)
-    open_ok = (plan_linux[0][:3] == ["gdbus", "call", "--session"]
-               and "['file:///home/u/My%20Files/a%20b.png']" in plan_linux[0]
-               and plan_linux[1] == ["xdg-open", "/home/u/My Files"] and plan_plain == [["xdg-open", "/home/u/a.pdf"]]
+    open_ok = ((not posix or (
+                   plan_linux[0][:3] == ["gdbus", "call", "--session"]
+                   and "['file:///home/u/My%20Files/a%20b.png']" in plan_linux[0]
+                   and plan_linux[1] == ["xdg-open", "/home/u/My Files"] and plan_plain == [["xdg-open", "/home/u/a.pdf"]]))
                and system_open_plan(r"C:\Users\u\My Files\a b.png", True, "win32")
                == [["explorer", r'/select,"C:\Users\u\My Files\a b.png"']]
-               and system_open_plan("/Users/u/a.png", True, "darwin") == [["open", "-R", "/Users/u/a.png"]]
+               and (not posix or system_open_plan("/Users/u/a.png", True, "darwin") == [["open", "-R", "/Users/u/a.png"]])
                and system_open_plan("/x", False, "linux", lambda t: None) == [])
     fm_file = Path(tempfile.mkdtemp(prefix="zn-fm-")) / "song.mp3"
     fm_file.write_bytes(b"x")
