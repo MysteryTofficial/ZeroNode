@@ -78,6 +78,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid as _uuid
 import webbrowser
 import zipfile
 import zlib
@@ -85,7 +86,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Optional
 import urllib.parse
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit
@@ -158,7 +159,7 @@ except (Exception, SystemExit) as _tkweb_err:  # pragma: no cover - env dependen
 # Application constants
 # ---------------------------------------------------------------------------
 
-__version__ = "8.2.0-alpha"
+__version__ = "8.3.0-alpha"
 
 APP_NAME = "ZeroNode"
 APP_TITLE = f"{APP_NAME} — v{__version__}"
@@ -177,6 +178,9 @@ HANDSHAKE_TIMEOUT_S = 6.0
 SESSION_RACE_WINDOW_S = 20.0     # two handshakes with opposite roles this close together = simultaneous connect
 SESSION_GRACE_S = 120.0          # previous session's receive key still accepted this long
 HANDSHAKE_MAX_SKEW_S = 120.0
+# Handshakes from ZeroNode up to 8.2.0 sign neither their time nor whom they're for (see bound_nonce). They are still
+# accepted, so older versions can connect and update; set to False once nobody needs them any more.
+HANDSHAKE_ACCEPT_UNBOUND = True
 TOR_HANDSHAKE_TIMEOUT_S = 110.0  # < MAX_SKEW: the signed HELLO must still be fresh on arrival
 PEER_KEEPALIVE_S = 30            # encrypted keepalive interval for authenticated peers
 PEER_IDLE_TIMEOUT_S = 150        # drop a peer (and its session keys) after this much silence
@@ -447,10 +451,14 @@ class GroupRecord:
     gov: dict[str, dict[str, Any]] = field(default_factory=dict)  # newest signed governance change per slot
     prev_secrets: list[bytes] = field(default_factory=list)       # before the last rotations (members who missed it)
     former_staff: dict[str, float] = field(default_factory=dict)  # ex-owner/ex-admin → when they lost the role
+    rekey_due: float = 0.0     # someone was removed at this time and the group key hasn't been changed since (0 = no)
 
 
 GROUP_MAIL_RECIPIENTS = 4     # a post made while no other member is online is sealed for this many members
-GROUP_PREV_SECRETS = 3        # old keys still accepted as proof from KNOWN members (so they get the new key)
+GROUP_PREV_SECRETS = 32       # old keys still accepted as proof from KNOWN members (so they get the new key); every
+                              # removal changes the key, so a member may have missed quite a few
+GROUP_REKEY_HOLD_S = 7 * 86400     # after a removal nobody unknown is let in until the key changed (at most this long)
+GROUP_REKEY_MIN_INTERVAL_S = 60.0  # removals by admins this close together share one key change
 GROUP_MEMBERS_MAX = 1000
 GROUP_GOV_MAX = 400
 
@@ -599,6 +607,12 @@ class GroupManager:
                 if isinstance(staff, dict):
                     rec.former_staff = {str(k): float(v) for k, v in staff.items()
                                         if _is_hex(str(k), 64) and isinstance(v, (int, float))}
+                keys = obj.get("member_keys")
+                for nid, x_hex in (keys.items() if isinstance(keys, dict) else ()):
+                    if nid in rec.members and _is_hex(str(x_hex), 64):
+                        rec.members[nid]["x"] = str(x_hex)
+                due = obj.get("rekey_due")
+                rec.rekey_due = float(due) if isinstance(due, (int, float)) and math.isfinite(due) else 0.0
                 rec.prev_secrets = [b for b in (_parse_hex_groups(x, 32) for x in obj.get("prev_secrets", [])
                                                 if isinstance(x, str)) if b is not None][-GROUP_PREV_SECRETS:]
                 with self._lock:
@@ -727,6 +741,7 @@ class GroupManager:
             elif action == "ban":
                 if target and target not in rec.banned:
                     rec.banned.append(target)
+                    rec.rekey_due = time.time()
                     if target in rec.admins:
                         rec.admins.remove(target)
                 else:
@@ -736,6 +751,7 @@ class GroupManager:
                 # "remove" would not stop the peer from posting again.
                 if target and target not in rec.banned:
                     rec.banned.append(target)
+                    rec.rekey_due = time.time()
                     rec.members.pop(target, None)
                     if target in rec.admins:
                         rec.admins.remove(target)
@@ -744,6 +760,9 @@ class GroupManager:
             elif action == "unban":
                 if target in rec.banned:
                     rec.banned.remove(target)
+                    if _is_hex(target, 64):
+                        # Known again: the key changed when they were removed, so they still prove the old one.
+                        rec.members.setdefault(target, {"node_id": target, "seen": time.time()})
                 else:
                     return False
             elif action == "invite":
@@ -782,8 +801,9 @@ class GroupManager:
         self._save(rec)
         return True
 
-    def rotate_secret(self, group_id: str) -> Optional[GroupRecord]:
-        """Owner-only: mint a new group secret (and epoch), invalidating old invite links."""
+    def rotate_secret(self, group_id: str, keep_invite: bool = False) -> Optional[GroupRecord]:
+        """Owner-only: mint a new group secret (and epoch), invalidating old invite links. The invite is switched on
+        again unless *keep_invite* (the automatic change after a removal leaves that choice alone)."""
         with self._lock:
             rec = self.groups.get(group_id)
             if rec is None:
@@ -792,11 +812,13 @@ class GroupManager:
             rec.secret = os.urandom(32)
             rec.group_key = derive_group_key(rec.secret, rec.salt)
             rec.secret_epoch += 1
-            rec.invite_enabled = True  # bans stay: the new key is never sent to a banned member
+            rec.rekey_due = 0.0
+            if not keep_invite:
+                rec.invite_enabled = True  # bans stay: the new key is never sent to a banned member
         self._save(rec)
         return rec
 
-    def apply_rotated_secret(self, group_id: str, secret_hex: str, epoch: int) -> bool:
+    def apply_rotated_secret(self, group_id: str, secret_hex: str, epoch: int, invite: bool = True) -> bool:
         """Adopt a rotated secret announced by the owner so we stay in the group."""
         secret = _parse_hex_groups(secret_hex, 32)
         if secret is None:
@@ -809,7 +831,8 @@ class GroupManager:
             rec.secret = secret
             rec.group_key = derive_group_key(secret, rec.salt)
             rec.secret_epoch = int(epoch)
-            rec.invite_enabled = True
+            rec.rekey_due = 0.0
+            rec.invite_enabled = invite
         self._save(rec)
         return True
 
@@ -858,6 +881,11 @@ class GroupManager:
         with self._lock:
             rec = self.groups.get(group_id)
             return [rec.group_key] + [derive_group_key(s, rec.salt) for s in reversed(rec.prev_secrets)] if rec else []
+
+    def rekey_pending(self) -> list[str]:
+        """Groups where someone was removed and the key hasn't been changed since."""
+        with self._lock:
+            return [gid for gid, rec in self.groups.items() if rec.rekey_due]
 
     # -- governance memory: newest signed change per slot (re-sent to members who missed it) ----------
     def gov_is_fresh(self, group_id: str, envelope: dict[str, Any]) -> bool:
@@ -945,6 +973,9 @@ class GroupManager:
                 "owner": rec.owner, "admins": rec.admins, "banned": rec.banned,
                 "invite_enabled": rec.invite_enabled, "secret_epoch": rec.secret_epoch,
                 "members": {k: round(float(v.get("seen", 0))) for k, v in list(rec.members.items())},
+                # (its own field, so an older ZeroNode still reads "members")
+                "member_keys": {k: v["x"] for k, v in list(rec.members.items()) if v.get("x")},
+                "rekey_due": rec.rekey_due,
                 "gov": dict(rec.gov), "prev_secrets": [b.hex() for b in rec.prev_secrets],
                 "former_staff": dict(rec.former_staff),
             }, indent=2))
@@ -1281,7 +1312,8 @@ def build_group_governance(
     if value is not None:
         base["value"] = value
     if action == "rotate_secret":
-        base["value"] = {"secret": group.secret.hex(), "epoch": group.secret_epoch, "salt": group.salt.hex()}
+        base["value"] = {"secret": group.secret.hex(), "epoch": group.secret_epoch, "salt": group.salt.hex(),
+                         "invite": bool(group.invite_enabled)}
     base["sig"] = sign_receipt(identity, base)
     return base
 
@@ -2025,17 +2057,41 @@ def generate_ephemeral_x25519() -> tuple[Any, str]:
     return private, public.hex()
 
 
-def build_hello(identity: NodeIdentity, port: int, eph_hex: str = "") -> dict[str, Any]:
+BOUND_NONCE_MARK = b"ZNb1"
+
+
+def _nonce_commitment(head: bytes, ts: float, audience: str) -> bytes:
+    return hashlib.sha256(b"ZeroNode-handshake-bind|" + head + b"|" + f"{ts:.3f}|{audience}".encode("utf-8")).digest()[:16]
+
+
+def bound_nonce(ts: float, audience: str) -> str:
+    """
+    A handshake nonce that commits to the message's time and to whom it is for: mark (4 bytes) + random (12) +
+    hash (16). The signature covers the nonce, so it covers both — nobody can re-date a captured hello or pass it on
+    to someone else. Older versions see an ordinary 32-byte nonce, so the protocol stays compatible; and since the
+    mark is signed too, a new handshake can't be made to look like an old one.
+    """
+    head = BOUND_NONCE_MARK + secrets.token_bytes(12)
+    return (head + _nonce_commitment(head, ts, audience)).hex()
+
+
+def handshake_is_bound(message: dict[str, Any]) -> bool:
+    return str(message.get("nonce", "")).lower().startswith(BOUND_NONCE_MARK.hex())
+
+
+def build_hello(identity: NodeIdentity, port: int, eph_hex: str = "", audience: str = "") -> dict[str, Any]:
     """
     Build the initiator's signed ``hello`` message.
 
     *eph_hex* is the initiator's ephemeral X25519 public key; when omitted a
     throwaway one is generated (its private half is discarded, so such a hello
     can only be used for verification tests, never to finish a session).
+    *audience* is whom it is for: ``onion:<address>``, ``node:<id>``, or "" (a node on this machine).
     """
     if not eph_hex and CRYPTO_AVAILABLE:
         _discard, eph_hex = generate_ephemeral_x25519()
-    nonce_hex = secrets.token_bytes(32).hex()
+    now = time.time()
+    nonce_hex = bound_nonce(now, audience)
     ed_hex = identity.ed_public_raw.hex()
     x_hex = identity.x_public_raw.hex()
     transcript = _hello_transcript(identity.node_id, ed_hex, x_hex, nonce_hex, port, eph_hex)
@@ -2047,9 +2103,10 @@ def build_hello(identity: NodeIdentity, port: int, eph_hex: str = "") -> dict[st
         "ed": ed_hex,
         "x": x_hex,
         "nonce": nonce_hex,
+        "to": audience,
         "port": int(port),
         "e": eph_hex,
-        "ts": time.time(),
+        "ts": now,
         "sig": signature,
     }
 
@@ -2058,7 +2115,8 @@ def build_hello_ack(identity: NodeIdentity, port: int, hello: dict[str, Any], ep
     """Build the responder's signed ``hello_ack``, binding it to *hello*'s nonce."""
     if not eph_hex and CRYPTO_AVAILABLE:
         _discard, eph_hex = generate_ephemeral_x25519()
-    nonce_hex = secrets.token_bytes(32).hex()
+    now, audience = time.time(), f"node:{hello.get('node', '')}"
+    nonce_hex = bound_nonce(now, audience)
     peer_nonce_hex = str(hello.get("nonce", ""))
     ed_hex = identity.ed_public_raw.hex()
     x_hex = identity.x_public_raw.hex()
@@ -2072,9 +2130,10 @@ def build_hello_ack(identity: NodeIdentity, port: int, hello: dict[str, Any], ep
         "x": x_hex,
         "nonce": nonce_hex,
         "peer_nonce": peer_nonce_hex,
+        "to": audience,
         "port": int(port),
         "e": eph_hex,
-        "ts": time.time(),
+        "ts": now,
         "sig": signature,
     }
 
@@ -2086,7 +2145,8 @@ def verify_handshake_message(message: dict[str, Any], max_skew_s: float = HANDSH
     Checks: known type, 32-byte keys, 32-byte nonce, 64-byte Ed25519 signature,
     that the node id is the BLAKE3 hash of the Ed25519 public key (self-certifying)
     and that the signature covers the canonical transcript. Rejects stale/future
-    timestamps.
+    timestamps, and a time or audience ("to") other than the signed one. Whether the
+    audience is *this* node is checked by the session manager.
     """
     if not CRYPTO_AVAILABLE:  # pragma: no cover - only without cryptography
         return False
@@ -2103,6 +2163,8 @@ def verify_handshake_message(message: dict[str, Any], max_skew_s: float = HANDSH
         return False
     if len(ed_raw) != 32 or len(x_raw) != 32 or len(nonce) != 32 or len(signature) != 64 or len(eph_raw) != 32:
         return False
+    if message["nonce"] != nonce.hex():  # one spelling only ("AB", "a b" …): it's compared as text further on
+        return False
     try:
         port_value = int(message.get("port", 0))
     except (TypeError, ValueError):
@@ -2117,7 +2179,12 @@ def verify_handshake_message(message: dict[str, Any], max_skew_s: float = HANDSH
         timestamp = float(message.get("ts", 0))
     except (TypeError, ValueError):
         return False
-    if abs(time.time() - timestamp) > max_skew_s:
+    if not math.isfinite(timestamp) or abs(time.time() - timestamp) > max_skew_s:
+        return False
+    if handshake_is_bound(message):
+        if not hmac.compare_digest(_nonce_commitment(nonce[:16], timestamp, str(message.get("to", ""))), nonce[16:]):
+            return False
+    elif not HANDSHAKE_ACCEPT_UNBOUND:
         return False
 
     ed_hex, x_hex = ed_raw.hex(), x_raw.hex()
@@ -2827,6 +2894,12 @@ class PeerSessionManager:
         self._pending_eph: dict[str, Any] = {}  # address -> our ephemeral X25519 private key
         self._seen_nonces: dict[str, float] = {}  # handshake nonce -> first-seen monotonic time
         self._identity_clash_seen: set[str] = set()
+        # Our onion address, for checking that a handshake is meant for us (the ones we had in this run stay valid).
+        self.own_onion: Optional[Callable[[], Optional[str]]] = None
+        self._own_onions: set[str] = set()
+        # Nodes that signed time + audience once: an old-style handshake in their name is a replay from before
+        # they updated.
+        self._bound_nodes: set[str] = set()
         self._tx_lock = threading.Lock()
         # Authenticated roaming: decides whether a peer's address may follow a
         # verified message that arrived from somewhere new (e.g. a re-dialled Tor
@@ -2836,6 +2909,31 @@ class PeerSessionManager:
         # can answer on the same connection/circuit (multi-lane Tor transfers).
         self.current_via: Optional[tuple[str, int]] = None
 
+    # -- whom a handshake is for ----------------------------------------------
+    def _audience_for(self, host: str, port: int) -> str:
+        """Whom we're greeting: the onion address we dial; on a connection a peer opened to us, that peer; "" for
+        another node on this machine."""
+        base = onion_base_host(host)
+        if base.endswith(".onion"):
+            return f"onion:{base}"
+        address = f"{host}:{int(port)}"
+        return next((f"node:{p.node_id}" for p in self.registry.all() if p.address == address), "")
+
+    def _meant_for_us(self, message: dict[str, Any]) -> bool:
+        node = str(message.get("node", ""))
+        if not handshake_is_bound(message):
+            return node not in self._bound_nodes
+        audience = str(message.get("to", ""))
+        onion = self.own_onion() if self.own_onion is not None else None
+        if onion:
+            self._own_onions.add(onion_base_host(onion))
+        if audience not in ("", f"node:{self.identity.node_id}") and \
+                not (audience.startswith("onion:") and audience[6:] in self._own_onions):
+            return False
+        if len(self._bound_nodes) < 65536:
+            self._bound_nodes.add(node)
+        return True
+
     # -- outbound -----------------------------------------------------------
     def initiate(self, host: str, port: int, quiet: bool = False) -> None:
         """Send a signed ``hello`` to ``host:port`` and remember our nonce."""
@@ -2844,7 +2942,7 @@ class PeerSessionManager:
             return
         address_tuple = (host, int(port))
         eph_private, eph_hex = generate_ephemeral_x25519()
-        hello = build_hello(self.identity, self.local_port, eph_hex)
+        hello = build_hello(self.identity, self.local_port, eph_hex, self._audience_for(host, int(port)))
         address = f"{host}:{int(port)}"
         self._pending[address] = hello["nonce"]
         self._pending_at[address] = time.monotonic()
@@ -3003,6 +3101,9 @@ class PeerSessionManager:
         if not verify_handshake_message(message):
             self._post_log("err", f"Rejected unauthenticated HELLO from {address} (bad signature or node id).")
             return
+        if not self._meant_for_us(message):
+            self._post_log("err", f"Rejected a HELLO from {address}: it wasn't made for this node (a replay).")
+            return
         if not self._remember_nonce(str(message["nonce"])):
             self._post_log("err", f"Rejected replayed HELLO from {address}.")
             return
@@ -3051,6 +3152,9 @@ class PeerSessionManager:
             return
         if str(message.get("peer_nonce", "")) != our_nonce:
             self._post_log("err", f"HELLO_ACK from {address} echoed the wrong nonce — dropping.")
+            return
+        if not self._meant_for_us(message):
+            self._post_log("err", f"HELLO_ACK from {address} wasn't made for this node — dropping.")
             return
 
         session_key = derive_session_key(
@@ -5286,6 +5390,493 @@ def make_thumbnail_png(path: Path, max_size: tuple[int, int] = THUMB_MAX_SIZE) -
         return None
 
 
+ANIM_PIXEL_BUDGET = 30_000_000   # frames × width × height of an animated preview (≈ 220 frames at full preview size)
+
+
+def make_animated_preview(path: Path, max_size: tuple[int, int] = THUMB_MAX_SIZE) -> Optional[bytes]:
+    """
+    An animated GIF/WebP re-encoded as a small animated WebP (GIF without WebP support) so it plays in chats —
+    like make_thumbnail_png: re-encoded (no metadata), size-capped, refuses decompression bombs. None when the
+    image isn't animated (the PNG preview is enough) or can't be made safely.
+    """
+    try:
+        from PIL import Image, ImageSequence, features
+    except ImportError:
+        return None
+    try:
+        if path.stat().st_size > 2 * MEME_AUTO_FETCH_MAX:
+            return None
+        with Image.open(path) as image:
+            count = int(getattr(image, "n_frames", 1) or 1)
+            if not getattr(image, "is_animated", False) or count < 2 or count > 5000:
+                return None
+            if image.width * image.height > 40_000_000:
+                return None
+            scale = min(1.0, max_size[0] / image.width, max_size[1] / image.height)
+            size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+            step = max(1, -(-count * size[0] * size[1] // ANIM_PIXEL_BUDGET))   # long ones: every n-th frame
+            frames, durations = [], []
+            for index, frame in enumerate(ImageSequence.Iterator(image)):
+                duration = int(frame.info.get("duration") or 100)
+                if index % step:
+                    if durations:
+                        durations[-1] += duration   # (skipped frames keep the timing)
+                    continue
+                frames.append(frame.convert("RGBA").resize(size, Image.LANCZOS))
+                durations.append(duration)
+        durations = [max(20, min(d, 60_000)) for d in durations]
+        out = io.BytesIO()
+        if features.check("webp"):
+            frames[0].save(out, "WEBP", save_all=True, append_images=frames[1:], duration=durations, loop=0,
+                           quality=80, method=4)
+        else:
+            frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], duration=durations, loop=0, disposal=2)
+        return out.getvalue()
+    except Exception:  # noqa: BLE001 - any decoder error just means "no animation"
+        return None
+
+
+# 🎞 GIF search with KLIPY (https://klipy.com): searched through Tor by ZeroNode itself (the window never talks to
+# KLIPY), previews handed to the page as data, the GIF you pick downloaded through Tor and sent as a normal picture.
+KLIPY_API = "https://api.klipy.com/api/v1/"
+KLIPY_PER_PAGE = 16
+KLIPY_PREVIEW_MAX = 700 * 1024
+KLIPY_FILTERS = (("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "strict"))
+KLIPY_ISOLATION = "zn-klipy"     # a Tor circuit of its own
+# The GIF button shows the GIFs from your chats first (nothing to set up, nothing leaves the computer); KLIPY is an
+# optional extra for whoever adds their own free key in Settings.
+LOCAL_GIFS_MAX = 60
+
+
+def klipy_key(settings: Any) -> str:
+    """Your own KLIPY key (Settings → GIFs), or "" — KLIPY is then simply not used."""
+    return str(settings.get("klipy_key") or "").strip() if settings is not None else ""
+
+
+def klipy_url_ok(url: Any) -> bool:
+    parts = urlparse(str(url or ""))
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (host == "klipy.com" or host.endswith(".klipy.com"))
+
+
+def klipy_items(payload: Any) -> tuple[list[dict[str, Any]], bool]:
+    """KLIPY's search/trending answer → ([{slug, title, preview, send}], more pages?). Ads and anything that isn't a
+    klipy.com https address are left out."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = data.get("data") if isinstance(data, dict) else None
+    items: list[dict[str, Any]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("type") == "ad" or not isinstance(row.get("file"), dict):
+            continue
+        files = row["file"]
+
+        def pick(sizes: tuple[str, ...], formats: tuple[str, ...]) -> str:
+            for size in sizes:
+                for fmt in formats:
+                    entry = (files.get(size) or {}).get(fmt) if isinstance(files.get(size), dict) else None
+                    if isinstance(entry, dict) and klipy_url_ok(entry.get("url")) and \
+                            int(entry.get("size") or 0) <= MEME_AUTO_FETCH_MAX:
+                        return str(entry["url"])
+            return ""
+        slug = str(row.get("slug") or row.get("id") or "")
+        preview, send = pick(("xs", "sm", "md"), ("webp", "gif", "jpg")), pick(("md", "sm", "hd"), ("gif", "webp"))
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,120}", slug) and preview and send:
+            items.append({"slug": slug, "title": clean_chat_text(str(row.get("title") or ""))[:80], "preview": preview,
+                          "send": send})
+    return items, bool(data.get("has_next")) if isinstance(data, dict) else False
+
+
+def sniff_image_mime(data: bytes) -> str:
+    """GIF, WebP, PNG or JPEG by their first bytes; "" for anything else."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return "image/jpeg" if data[:3] == b"\xff\xd8\xff" else ""
+
+
+VIEW_MAX_SIZE = (2560, 2560)    # 🖼 the zoomable viewer: pictures up to this size …
+VIEW_ANIM_SIZE = (1280, 1280)   # … and GIFs (every frame is kept in memory while it's made)
+
+
+def make_view_image(path: Path) -> Optional[bytes]:
+    """
+    A picture at viewing size for the zoomable picture viewer — re-encoded like every preview (no metadata kept,
+    decompression bombs refused), turned the right way up (phone photos), a GIF or animated WebP still animated.
+    """
+    try:
+        from PIL import Image, ImageOps, features
+    except ImportError:
+        return None
+    try:
+        if path.stat().st_size > 2 * MEME_AUTO_FETCH_MAX:
+            return None
+        if path.suffix.lower() in (".gif", ".webp"):
+            anim = make_animated_preview(path, VIEW_ANIM_SIZE)
+            if anim is not None:
+                return anim
+        with Image.open(path) as image:
+            if image.width * image.height > 40_000_000:
+                return None
+            image.seek(0)
+            upright = ImageOps.exif_transpose(image)
+            frame = upright.convert("RGBA") if upright.mode not in ("RGB", "RGBA") else upright.copy()
+        frame.thumbnail(VIEW_MAX_SIZE)
+        out = io.BytesIO()
+        if features.check("webp"):
+            frame.save(out, "WEBP", quality=90, method=4)
+        else:
+            frame.save(out, "PNG")
+        return out.getvalue()
+    except Exception:  # noqa: BLE001 - any decoder error: the viewer shows the preview instead
+        return None
+
+
+def image_mime(data: bytes) -> str:
+    """The type of a preview we made (PNG, or an animated WebP/GIF)."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/gif" if data[:6] in (b"GIF87a", b"GIF89a") else "image/png"
+
+
+# 🏷 Stickers: one folder per pack under stickers/ (re-encoded images named by their hash), and stickers.json for what
+# you organised — the packs' order, each pack's order and the stickers' names.
+STICKER_META = "stickers.json"
+STICKERS_PER_PACK = 300
+STICKER_SUFFIXES = (".png", ".webp", ".gif")
+STICKER_RECENT_MAX = 24
+
+
+def clean_pack_name(name: Any) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 _-]+", "", str(name or ""))).strip()[:40]
+
+
+class StickerBook:
+    """Your sticker packs: rename, reorder, move between packs, delete — only ever inside the stickers folder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    # -- what's stored ---------------------------------------------------------
+    def _meta(self) -> dict[str, Any]:
+        try:
+            data = json.loads((self.root / STICKER_META).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        return {"packs": [p for p in data.get("packs", []) if isinstance(p, str)],
+                "order": {k: [f for f in v if isinstance(f, str)] for k, v in (data.get("order") or {}).items()
+                          if isinstance(v, list)},
+                "names": {k: str(v)[:60] for k, v in (data.get("names") or {}).items() if isinstance(k, str)}}
+
+    def _save(self, meta: dict[str, Any]) -> None:
+        with contextlib.suppress(OSError):
+            FriendsManager._write_plain(self.root / STICKER_META, json.dumps(meta, ensure_ascii=False, indent=1))
+
+    @staticmethod
+    def sticker_id(pack: str, file: str) -> str:
+        return hashlib.sha256(f"{pack}/{file}".encode("utf-8")).hexdigest()[:16]
+
+    def _folders(self) -> list[Path]:
+        with contextlib.suppress(OSError):
+            return [p for p in self.root.iterdir() if p.is_dir() and clean_pack_name(p.name) == p.name and p.name]
+        return []
+
+    def packs(self) -> list[dict[str, Any]]:
+        """[{name, stickers: [{id, pack, file, path, name}]}] in your order (new ones at the end)."""
+        meta = self._meta()
+        folders = {f.name: f for f in self._folders()}
+        order = [p for p in meta["packs"] if p in folders] + sorted(p for p in folders if p not in meta["packs"])
+        out = []
+        for pack in order:
+            with contextlib.suppress(OSError):
+                files = {f.name: f for f in folders[pack].iterdir() if f.is_file() and f.suffix.lower() in STICKER_SUFFIXES}
+                listed = [f for f in meta["order"].get(pack, []) if f in files]
+                names = listed + sorted(f for f in files if f not in listed)
+                out.append({"name": pack, "stickers": [
+                    {"id": self.sticker_id(pack, f), "pack": pack, "file": f, "path": files[f],
+                     "name": meta["names"].get(f"{pack}/{f}", "")} for f in names[:STICKERS_PER_PACK]]})
+        return out
+
+    def find(self, sticker_id: str) -> Optional[dict[str, Any]]:
+        if not re.fullmatch(r"[0-9a-f]{16}", str(sticker_id or "")):
+            return None
+        return next((s for p in self.packs() for s in p["stickers"] if s["id"] == sticker_id), None)
+
+    # -- changes ---------------------------------------------------------------
+    def added(self, pack: str, file: str, name: str = "") -> None:
+        """A new sticker: at the end of its pack, named after the image it came from (when that's a real name)."""
+        meta = self._meta()
+        meta["order"].setdefault(pack, [f.name for f in sorted((self.root / pack).iterdir()) if f.name != file]
+                                 if (self.root / pack).is_dir() else [])
+        if file not in meta["order"][pack]:
+            meta["order"][pack].append(file)
+        if pack not in meta["packs"]:
+            meta["packs"].append(pack)
+        nice = clean_display_name(re.sub(r"[-_]+", " ", name))[:60]
+        if nice and not re.fullmatch(r"[0-9a-f ]{12,}", nice) and f"{pack}/{file}" not in meta["names"]:
+            meta["names"][f"{pack}/{file}"] = nice
+        self._save(meta)
+
+    def rename(self, sticker_id: str, name: str) -> bool:
+        found = self.find(sticker_id)
+        if found is None:
+            return False
+        meta = self._meta()
+        nice = clean_display_name(name)[:60]
+        key = f"{found['pack']}/{found['file']}"
+        if nice:
+            meta["names"][key] = nice
+        else:
+            meta["names"].pop(key, None)
+        self._save(meta)
+        return True
+
+    def shift(self, sticker_id: str, delta: int) -> bool:
+        found = self.find(sticker_id)
+        if found is None:
+            return False
+        pack = next(p for p in self.packs() if p["name"] == found["pack"])
+        files = [s["file"] for s in pack["stickers"]]
+        at = files.index(found["file"])
+        to = max(0, min(len(files) - 1, at + delta))
+        files.insert(to, files.pop(at))
+        meta = self._meta()
+        meta["order"][found["pack"]] = files
+        self._save(meta)
+        return to != at
+
+    def move(self, sticker_id: str, pack: str) -> bool:
+        """Into another pack (made if it's new); its name goes along."""
+        found, pack = self.find(sticker_id), clean_pack_name(pack)
+        if found is None or not pack or pack == found["pack"]:
+            return False
+        target = self.root / pack
+        target.mkdir(exist_ok=True)
+        if (target / found["file"]).exists():
+            found["path"].unlink(missing_ok=True)   # (the same picture is already there)
+        else:
+            os.replace(found["path"], target / found["file"])
+        meta = self._meta()
+        name = meta["names"].pop(f"{found['pack']}/{found['file']}", "")
+        if name:
+            meta["names"][f"{pack}/{found['file']}"] = name
+        meta["order"][found["pack"]] = [f for f in meta["order"].get(found["pack"], []) if f != found["file"]]
+        meta["order"].setdefault(pack, [])
+        if found["file"] not in meta["order"][pack]:
+            meta["order"][pack].append(found["file"])
+        if pack not in meta["packs"]:
+            meta["packs"].append(pack)
+        self._save(meta)
+        return True
+
+    def delete(self, sticker_id: str) -> bool:
+        found = self.find(sticker_id)
+        if found is None:
+            return False
+        found["path"].unlink(missing_ok=True)
+        meta = self._meta()
+        meta["names"].pop(f"{found['pack']}/{found['file']}", None)
+        meta["order"][found["pack"]] = [f for f in meta["order"].get(found["pack"], []) if f != found["file"]]
+        self._save(meta)
+        return True
+
+    def new_pack(self, name: str) -> str:
+        name = clean_pack_name(name)
+        if not name or name.lower() in {f.name.lower() for f in self._folders()}:
+            return ""
+        (self.root / name).mkdir()
+        meta = self._meta()
+        meta["packs"].append(name)
+        self._save(meta)
+        return name
+
+    def rename_pack(self, old: str, new: str) -> str:
+        new = clean_pack_name(new)
+        if old not in {f.name for f in self._folders()} or not new or new == old or \
+                new.lower() in {f.name.lower() for f in self._folders() if f.name != old}:
+            return ""
+        os.replace(self.root / old, self.root / new)
+        meta = self._meta()
+        meta["packs"] = [new if p == old else p for p in meta["packs"]]
+        if old in meta["order"]:
+            meta["order"][new] = meta["order"].pop(old)
+        meta["names"] = {(f"{new}/{k.split('/', 1)[1]}" if k.split("/", 1)[0] == old else k): v
+                         for k, v in meta["names"].items()}
+        self._save(meta)
+        return new
+
+    def shift_pack(self, name: str, delta: int) -> bool:
+        order = [p["name"] for p in self.packs()]
+        if name not in order:
+            return False
+        at = order.index(name)
+        to = max(0, min(len(order) - 1, at + delta))
+        order.insert(to, order.pop(at))
+        meta = self._meta()
+        meta["packs"] = order
+        self._save(meta)
+        return to != at
+
+    def delete_pack(self, name: str) -> int:
+        """Delete a pack and its stickers; returns how many stickers went."""
+        if name not in {f.name for f in self._folders()}:
+            return 0
+        folder = self.root / name
+        count = sum(1 for f in folder.iterdir() if f.suffix.lower() in STICKER_SUFFIXES)
+        shutil.rmtree(folder, ignore_errors=True)
+        meta = self._meta()
+        meta["packs"] = [p for p in meta["packs"] if p != name]
+        meta["order"].pop(name, None)
+        meta["names"] = {k: v for k, v in meta["names"].items() if k.split("/", 1)[0] != name}
+        self._save(meta)
+        return count
+
+
+# 🎞 Your GIFs: the ones from your chats (found by their animated previews), the ones you added (gifs/), and what you
+# organised in gifs.json — names, ⭐ favourites in your order, GIFs hidden from the panel.
+GIFS_DIR = "gifs"
+GIF_META = "gifs.json"
+GIF_LIBRARY_MAX = 400
+
+
+class GifLibrary:
+    """Everything the GIF panel offers and Settings → GIFs organises. A chat GIF's id is its content id (64 hex); an
+    added GIF's id is 16 hex (its file in gifs/). Hiding never touches a chat; deleting is only for added GIFs."""
+
+    def __init__(self, home: Path, thumbs: Path, content_path: Callable[[str], Optional[str]]) -> None:
+        self.dir, self.thumbs, self.content_path = Path(home) / GIFS_DIR, Path(thumbs), content_path
+        self.meta_path = Path(home) / GIF_META
+
+    def _meta(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        return {"names": {k: str(v)[:60] for k, v in (data.get("names") or {}).items() if isinstance(k, str)},
+                "favorites": [f for f in data.get("favorites", []) if isinstance(f, str)],
+                "hidden": [h for h in data.get("hidden", []) if isinstance(h, str)]}
+
+    def _save(self, meta: dict[str, Any]) -> None:
+        with contextlib.suppress(OSError):
+            FriendsManager._write_plain(self.meta_path, json.dumps(meta, ensure_ascii=False, indent=1))
+
+    @staticmethod
+    def _nice(stem: str) -> str:
+        name = clean_display_name(re.sub(r"[-_]+", " ", stem))[:60]
+        return "" if re.fullmatch(r"[0-9a-f ]{12,}", name) else name
+
+    def items(self, hidden: bool = False) -> list[dict[str, Any]]:
+        """[{id, kind ("chat"/"added"), path (to send), preview (to show), name, favorite, hidden}] — favourites first
+        in your order, then the newest. Hidden ones only when *hidden*."""
+        meta = self._meta()
+        names, favs, hide = meta["names"], meta["favorites"], set(meta["hidden"])
+        found: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(OSError):
+            for anim in sorted(self.thumbs.glob("*.anim"), key=lambda p: -p.stat().st_mtime)[:GIF_LIBRARY_MAX]:
+                cid = anim.stem
+                path = self.content_path(cid) if _is_hex(cid, 64) else None
+                if path and Path(path).is_file():
+                    found[cid] = {"id": cid, "kind": "chat", "path": Path(path), "preview": anim,
+                                  "name": names.get(cid) or self._nice(Path(path).stem), "when": anim.stat().st_mtime}
+        with contextlib.suppress(OSError):
+            for file in self.dir.glob("*"):
+                if re.fullmatch(r"[0-9a-f]{16}\.(gif|webp)", file.name):
+                    gid = file.stem
+                    preview = next((p for p in (self.dir / f"{gid}.anim", self.dir / f"{gid}.png") if p.is_file()), file)
+                    found[gid] = {"id": gid, "kind": "added", "path": file, "preview": preview,
+                                  "name": names.get(gid, ""), "when": file.stat().st_mtime}
+        for item in found.values():
+            item["favorite"], item["hidden"] = item["id"] in favs, item["id"] in hide
+        ordered = [found[f] for f in favs if f in found] + sorted(
+            (i for i in found.values() if not i["favorite"]), key=lambda i: -i["when"])
+        return [i for i in ordered if hidden or not i["hidden"]]
+
+    def find(self, gif_id: str) -> Optional[dict[str, Any]]:
+        if not re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{64}", str(gif_id or "")):
+            return None
+        return next((i for i in self.items(hidden=True) if i["id"] == gif_id), None)
+
+    def add(self, source: Path) -> str:
+        """Add a GIF (or animated WebP) from your computer: kept as it is for sending (its metadata dropped by
+        re-encoding only for the preview shown here) — "" when it isn't a picture ZeroNode can use."""
+        source = Path(source)
+        preview = make_animated_preview(source) or make_thumbnail_png(source)
+        if preview is None or source.suffix.lower() not in (".gif", ".webp") or source.stat().st_size > MEME_AUTO_FETCH_MAX:
+            return ""
+        data = source.read_bytes()
+        gid = hashlib.sha256(data).hexdigest()[:16]
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / f"{gid}{source.suffix.lower()}").write_bytes(data)
+        (self.dir / f"{gid}{'.anim' if image_mime(preview) != 'image/png' else '.png'}").write_bytes(preview)
+        meta = self._meta()
+        nice = self._nice(source.stem)
+        if nice and gid not in meta["names"]:
+            meta["names"][gid] = nice
+            self._save(meta)
+        return gid
+
+    def rename(self, gif_id: str, name: str) -> bool:
+        if self.find(gif_id) is None:
+            return False
+        meta = self._meta()
+        nice = clean_display_name(name)[:60]
+        if nice:
+            meta["names"][gif_id] = nice
+        else:
+            meta["names"].pop(gif_id, None)
+        self._save(meta)
+        return True
+
+    def favorite(self, gif_id: str, on: bool) -> bool:
+        if self.find(gif_id) is None:
+            return False
+        meta = self._meta()
+        meta["favorites"] = [f for f in meta["favorites"] if f != gif_id] + ([gif_id] if on else [])
+        self._save(meta)
+        return True
+
+    def shift(self, gif_id: str, delta: int) -> bool:
+        """Move a favourite earlier or later in the panel."""
+        meta = self._meta()
+        favs = [f for f in meta["favorites"] if self.find(f) is not None]
+        if gif_id not in favs:
+            return False
+        at = favs.index(gif_id)
+        favs.insert(max(0, min(len(favs) - 1, at + delta)), favs.pop(at))
+        meta["favorites"] = favs
+        self._save(meta)
+        return True
+
+    def hide(self, gif_id: str, on: bool) -> bool:
+        if self.find(gif_id) is None:
+            return False
+        meta = self._meta()
+        meta["hidden"] = [h for h in meta["hidden"] if h != gif_id] + ([gif_id] if on else [])
+        if on:
+            meta["favorites"] = [f for f in meta["favorites"] if f != gif_id]
+        self._save(meta)
+        return True
+
+    def delete(self, gif_id: str) -> bool:
+        """Delete a GIF you added (chat GIFs are hidden instead — they belong to the chat)."""
+        found = self.find(gif_id)
+        if found is None or found["kind"] != "added":
+            return False
+        for file in self.dir.glob(f"{gif_id}.*"):
+            file.unlink(missing_ok=True)
+        meta = self._meta()
+        meta["names"].pop(gif_id, None)
+        meta["favorites"] = [f for f in meta["favorites"] if f != gif_id]
+        meta["hidden"] = [h for h in meta["hidden"] if h != gif_id]
+        self._save(meta)
+        return True
+
+
 CHAT_OP_KINDS = ("react", "edit", "delete")
 FRIEND_POW_BITS = 18            # ~0.3 s once per new contact; makes request floods expensive
 FRIEND_NOPOW_PER_HOUR = 5       # requests from older versions (no puzzle) accepted per hour
@@ -6245,11 +6836,9 @@ def restore_full_backup(data: bytes, password: str, target: Path) -> int:
     return count
 
 
-def panic_wipe(home: Path) -> int:
-    """Overwrite the most sensitive files with random bytes, then delete the whole profile folder."""
+def overwrite_sensitive_files(home: Path) -> int:
+    """Overwrite a profile's most sensitive files (keys, chats, friends, groups, settings …) with random bytes."""
     home = Path(home)
-    if not (home / PROFILE_MARKER).exists() and not (home / "identity_ed25519.pem").exists():
-        raise ValueError("refusing to wipe: this doesn't look like a ZeroNode profile folder")
     count = 0
     for path in _vault_files(home) + [home / VAULT_FILE]:
         with contextlib.suppress(OSError):
@@ -6259,6 +6848,15 @@ def panic_wipe(home: Path) -> int:
                 handle.flush()
                 os.fsync(handle.fileno())
             count += 1
+    return count
+
+
+def panic_wipe(home: Path) -> int:
+    """Overwrite the most sensitive files with random bytes, then delete the whole profile folder."""
+    home = Path(home)
+    if not (home / PROFILE_MARKER).exists() and not (home / "identity_ed25519.pem").exists():
+        raise ValueError("refusing to wipe: this doesn't look like a ZeroNode profile folder")
+    count = overwrite_sensitive_files(home)
     shutil.rmtree(home, ignore_errors=True)
     _VAULT["key"] = None
     return count
@@ -6292,7 +6890,7 @@ IDENTITIES_DIR = Path(os.environ.get("ZERONODE_IDENTITIES", str(Path.home() / ".
 
 def list_identities() -> list[tuple[str, Path]]:
     """Your separate identities: the main profile plus ~/.zeronode-identities/<name>/ (and the one in use)."""
-    out = [("main", DEFAULT_PROFILE_HOME)]
+    out = [("main", DEFAULT_PROFILE_HOME)] if DEFAULT_PROFILE_HOME.is_dir() else []
     with contextlib.suppress(OSError):
         out += [(p.name, p) for p in sorted(IDENTITIES_DIR.iterdir()) if p.is_dir() and not p.name.startswith(".")]
     if not any(str(path) == str(ZERONODE_HOME) for _n, path in out):
@@ -6300,15 +6898,82 @@ def list_identities() -> list[tuple[str, Path]]:
     return out
 
 
+def instance_running(home: Path) -> bool:
+    """Is ZeroNode open with this profile right now (in another window)? (Only knocks — doesn't bring it forward.)"""
+    try:
+        data = json.loads((Path(home) / INSTANCE_FILE).read_text(encoding="utf-8"))
+        with socket.create_connection((LOOPBACK_BIND, int(data["port"])), timeout=1.0):
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def profile_delete_problem(path: Path) -> str:
+    """Why this profile can't be deleted from the interface ("" when it can): not the one in use, not the main
+    profile, only a real profile folder in your profiles folder, and not while it's open in another window."""
+    path = Path(path)
+    try:
+        here, main, real = ZERONODE_HOME.resolve(), DEFAULT_PROFILE_HOME.resolve(), path.resolve()
+        base = IDENTITIES_DIR.resolve()
+    except OSError:
+        return "it can't be found"
+    if real == here:
+        return "it's the profile you're using — switch to another profile first"
+    if real == main:
+        return "the main profile can't be deleted here (Settings → Privacy & safety → Wipe, from inside it)"
+    if path.is_symlink() or real.parent != base or path.name.startswith(".") or not real.is_dir():
+        return "it isn't one of your profiles"
+    if instance_running(real):
+        return "it's open in another ZeroNode window — close that first"
+    return ""
+
+
+def delete_profile(path: Path) -> int:
+    """Delete one of your other profiles for good: its sensitive files overwritten first, then the whole folder.
+    Returns how many files were overwritten. (Never the profile in use — and the running one's lock stays.)"""
+    problem = profile_delete_problem(path)
+    if problem:
+        raise ValueError(problem)
+    count = overwrite_sensitive_files(Path(path))
+    shutil.rmtree(Path(path), ignore_errors=True)
+    if Path(path).exists():
+        raise OSError("some files couldn't be deleted")
+    return count
+
+
+def relaunch_command(frozen: Optional[bool] = None, environ: Optional[dict[str, str]] = None,
+                     executable: Optional[str] = None, argv: Optional[list[str]] = None) -> list[str]:
+    """How to start this same ZeroNode again: the .AppImage file (not its temporary mount), the .exe, or Python with
+    zeronode.py — with the same options (except --start-minimized: a switch should show the window)."""
+    frozen = FROZEN if frozen is None else frozen
+    environ = dict(os.environ) if environ is None else environ
+    executable = sys.executable if executable is None else executable
+    options = [a for a in (sys.argv[1:] if argv is None else argv) if a != "--start-minimized"]
+    if frozen:
+        return [environ["APPIMAGE"] if environ.get("APPIMAGE") else executable] + options
+    return [executable, str(Path(__file__).resolve())] + options
+
+
 def restart_with_home(home: Path, password: Optional[str] = None) -> None:
-    """Restart ZeroNode with another profile folder (identity switch / decoy)."""
-    os.environ["ZERONODE_HOME"] = str(home)
-    os.environ.pop("ZERONODE_PASSWORD", None)
+    """Restart ZeroNode with another profile folder (profile switch / decoy): start the new one — it waits until
+    this one has quit — then quit. (Like an update's restart: works in the AppImage and the Windows app too.)"""
+    env = clean_child_environment() if FROZEN else dict(os.environ)
+    env["ZERONODE_HOME"] = str(home)
+    env["ZERONODE_WAIT_PID"] = str(os.getpid())
+    env.pop("ZERONODE_PASSWORD", None)
     if password is not None:
-        os.environ["ZERONODE_PASSWORD"] = password  # read once and removed by the new process
-    argv = [sys.executable] + (sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv)
-    argv = [a for a in argv if a != "--start-minimized"]
-    os.execv(sys.executable, argv)
+        env["ZERONODE_PASSWORD"] = password  # read once and removed by the new process
+    if os.name == "nt":
+        subprocess.Popen(relaunch_command(), env=env, close_fds=True, creationflags=getattr(
+            subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        subprocess.Popen(relaunch_command(), env=env, close_fds=True, start_new_session=True)
+    raise SystemExit(0)
+
+
+def profile_label(name: str, path: Path) -> str:
+    """How a profile is called in the interface ("Main" for ~/.zeronode, otherwise its folder's name)."""
+    return "Main" if str(path) == str(DEFAULT_PROFILE_HOME) else name.replace("-", " ").strip() or name
 
 
 def ensure_vault_unlocked(gui: bool) -> bool:
@@ -7288,6 +7953,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scheduled": [],             # messages to send later: {id, chat, channel, text, at, made} (sent by this ZeroNode)
     "my_reminders": [],          # "remind me" on a message: {id, page, chat_name, text, at}
     "web_previews": False,       # previews of https:// links in chats, fetched through Tor (off: a button per link)
+    "sticker_recent": [],        # 🏷 the stickers you sent last (ids), for the panel's Recent tab
+    "group_last_channel": {},    # group id → the channel page you were in last (a click on the group opens it)
+    "klipy_key": "",             # 🎞 GIF search: your own KLIPY app key (empty = off)
+    "klipy_customer": "",        # the random id KLIPY asks for (per profile, not linked to your identity)
+    "klipy_filter": "medium",    # KLIPY's content filter: off / low / medium / high
     "pinned_chats": [],          # "friend:<id>" / "group:<id>": shown under 📌 Pinned in the new interface's sidebar
     "detail_level": "simple",    # "simple" = plain words · "advanced" = technical facts shown in place
     "ui_engine": "new",          # "new" = the new interface in its own window · "classic" = the old window
@@ -7313,7 +7983,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "text_scale": 100,           # page text size in %
     "accent": "blue",            # new interface: accent colour (see LOOK_ACCENTS)
     "font": "system",            # new interface: "system" / "inter" / "readable" (Atkinson Hyperlegible)
-    "message_style": "lines",    # new interface: "lines" (like Discord) / "bubbles"
+    "message_style": "bubbles",  # new interface: "bubbles" (the default) / "lines" (like Discord)
+    "look_version": 1,           # 2: the one-time switch to chat bubbles as the default is done
     "density": "comfortable",    # new interface: "comfortable" / "compact"
     "details_panel": "remember", # new interface: chat ⓘ Details — "remember" (as you left it) / "always" / "never"
     "start_page": "home",        # new interface: "home" / "chats" / "global_index" / "last" (where you left off)
@@ -7398,15 +8069,30 @@ LOOK_ACCENTS = ("blue", "violet", "green", "teal", "orange", "pink", "red")
 LOOK_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
     "theme": (("dark", "dark"), ("light", "light"), ("system", "like my computer"), ("contrast", "high contrast")),
     "font": (("system", "system font"), ("inter", "Inter"), ("readable", "easy to read")),
-    "message_style": (("lines", "lines (like Discord)"), ("bubbles", "bubbles")),
+    "message_style": (("bubbles", "bubbles"), ("lines", "lines (like Discord)")),
     "density": (("comfortable", "comfortable"), ("compact", "compact")),
     "details_panel": (("remember", "as I left it"), ("always", "always open"), ("never", "never")),
     "start_page": (("home", "Home"), ("chats", "Chats"), ("global_index", "Files"), ("last", "where I left off")),
 }
 LOOK_KEYS = ("theme", "accent", "font", "message_style", "density", "text_scale")
+
+
+def upgrade_look_defaults(settings: "AppSettings") -> bool:
+    """Once per profile: chat bubbles became the default. A profile still on "lines" switches — unless its look is one
+    of the ready-made "lines" looks (Forest, Power user, High contrast): that was picked on purpose. True if switched."""
+    if int(settings.get("look_version")) >= 2:
+        return False
+    current = {key: settings.get(key) for key in LOOK_KEYS}
+    chosen = any(current == values for key, _label, _desc, values in LOOK_PRESETS
+                 if values["message_style"] == "lines" and key != "zeronode")
+    switched = current["message_style"] == "lines" and not chosen
+    if switched:
+        settings.set("message_style", "bubbles")
+    settings.set("look_version", 2)
+    return switched
 LOOK_PRESETS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
-    ("zeronode", "ZeroNode", "dark and blue — the default",
-     {"theme": "dark", "accent": "blue", "font": "system", "message_style": "lines", "density": "comfortable", "text_scale": 100}),
+    ("zeronode", "ZeroNode", "dark and blue, chat bubbles — the default",
+     {"theme": "dark", "accent": "blue", "font": "system", "message_style": "bubbles", "density": "comfortable", "text_scale": 100}),
     ("midnight", "Midnight", "dark and violet, chat bubbles",
      {"theme": "dark", "accent": "violet", "font": "inter", "message_style": "bubbles", "density": "comfortable", "text_scale": 100}),
     ("daylight", "Daylight", "light, chat bubbles",
@@ -8792,6 +9478,9 @@ class ContentDiscovery:
         # or a key rotation — can re-check them without the peer having to send them again.
         self._offers: dict[str, tuple[bytes, set[str]]] = {}
         self._group_peer_listeners: list[Callable[[str, PeerRecord], None]] = []
+        self._rekeyed_at: dict[str, float] = {}  # group -> when we last changed its key after a removal (monotonic)
+        # Called with the group id after its key was changed because someone was removed.
+        self.on_rekey: Optional[Callable[[str], None]] = None
         self._members_lock = threading.Lock()
         # Swarm discovery: don't forward our own PEX entry beyond direct peers ("unlisted").
         self.unlisted = False
@@ -8867,6 +9556,8 @@ class ContentDiscovery:
             known_member = peer.node_id in group.members or peer.node_id == group.owner or peer.node_id in group.admins
             if not group.invite_enabled and not known_member:
                 return False  # the owner switched the invite off: nobody new gets in, even with the link
+            if not known_member and group.owner and 0 <= time.time() - group.rekey_due < GROUP_REKEY_HOLD_S:
+                return False  # someone was just removed and still has this key: it could be them with a new identity
             keys = [group.group_key]
             if self._group_manager is not None and known_member:
                 # A known member who missed a key rotation still proves the OLD key: let them in, so they get the
@@ -9003,6 +9694,33 @@ class ContentDiscovery:
         for peer in peers:
             self.session.send_to_peer(peer, message)
         return len(peers)
+
+    def rekey_if_due(self, group_id: str, force: bool = False) -> bool:
+        """Owner only, after a removal (by anyone allowed to): change the group key. A ban only names an identity, and
+        identities are free — without a new key the removed person walks back in with a fresh one. Known members get
+        the key now or when they next connect. Several removals by admins share one change, unless *force*."""
+        manager = self._group_manager
+        group = manager.get(group_id) if manager is not None else None
+        if group is None or not group.rekey_due or self._identity is None or group.owner != self._node_id:
+            return False
+        now = time.monotonic()
+        if not force and now - self._rekeyed_at.get(group_id, -1e9) < GROUP_REKEY_MIN_INTERVAL_S:
+            return False  # the periodic check does it (until then no unknown node is let in)
+        self._rekeyed_at[group_id] = now
+        rec = manager.rotate_secret(group_id, keep_invite=True)
+        changes = [build_group_governance(self._identity, rec, "rotate_secret")]
+        if not rec.invite_enabled:  # (ZeroNode up to 8.2.0 switches the invite on with every new key)
+            changes.append(build_group_governance(self._identity, rec, "invite", value=False))
+        for envelope in changes:
+            manager.gov_remember(group_id, envelope)
+            self.gossip_governance(group_id, envelope)
+        for peer in self.group_peers(group_id):  # after the new key, so they recognise the proof
+            self.send_membership_proofs(peer)
+        self._post_log("ok", f"🔑 Changed the key of '{rec.name}' because someone was removed: they can't come back "
+                             "with a new identity. Members get the new key by themselves; old invite links are dead.")
+        if self.on_rekey is not None:
+            self.on_rekey(group_id)
+        return True
 
     def announce_posts_to(self, group_id: str, peer: PeerRecord, limit: int = 300) -> None:
         if not self.peer_in_group(group_id, peer):
@@ -9369,7 +10087,8 @@ class ContentDiscovery:
             except (TypeError, ValueError):
                 epoch = 0
             if isinstance(value, dict) and value.get("secret") and \
-                    self._group_manager.apply_rotated_secret(group_id, str(value["secret"]), epoch):
+                    self._group_manager.apply_rotated_secret(group_id, str(value["secret"]), epoch,
+                                                             invite=value.get("invite") is not False):
                 self._post_log("net", "Group secret was rotated by the owner (old invite links are now dead).")
                 self.refresh_memberships()  # prove the new key right away (group traffic keeps flowing)
                 for listener in list(self._policy_listeners):
@@ -9386,6 +10105,9 @@ class ContentDiscovery:
             if target == self._node_id and action in ("ban", "kick"):
                 self._post_log("err", "You were removed from this group by its owner or an admin.")
                 self.refresh_memberships()  # stop proving the group
+            elif action in ("ban", "kick") and self._group_manager.role_of(group_id, self._node_id) == "owner":
+                self.gossip_governance(group_id, envelope)  # members who don't know it yet must not pass the key on
+                self.rekey_if_due(group_id)
             for listener in list(self._policy_listeners):
                 listener(group_id)
             self._on_change()
@@ -13930,6 +14652,8 @@ SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
     ("settings_files", "Downloads folder, download and upload limits, pausing transfers, seeding."),
     ("settings_appearance", "Ready-made looks, accent colour, font, chat bubbles, spacing, the sidebar's order, theme, "
                             "text size, language, the window."),
+    ("settings_stickers", "Your sticker packs: rename, reorder, move between packs and delete stickers."),
+    ("settings_gifs", "Your GIFs: favourites and their order, names, hiding, adding your own — and KLIPY search."),
     ("settings_web", "Use ZeroNode from a browser on this computer or in your home network."),
     ("settings_network", "Tor, bridges for networks that block Tor, saved peers, how ZeroNode finds others."),
     ("settings_updates", "Your version, new versions and installing them."),
@@ -15115,6 +15839,8 @@ def _attachment_html(attach: dict[str, Any], ctx: dict[str, Any], scope: str) ->
     caption = f'<span class="muted">{name} · {size}</span> · ' + " · ".join(links)
     if attach.get("image") and cid in ctx.get("thumbs", set()):
         return f'<div class="msg-media"><!--zn-img:{cid}--><br>{caption}</div>'
+    if local and ctx.get("modern") and is_voice_attachment(attach):  # 🎤 plays right in the message
+        return f'<div class="msg-voice">🎤 <!--zn-player:voice:{cid}--><br>{caption}</div>'
     icon = "🖼" if attach.get("image") else ("🎤" if is_voice_attachment(attach) else "📎")
     return f'<div class="msg-file">{icon} {caption}</div>'
 
@@ -15819,36 +16545,133 @@ def _media_body(chat: str, ctx: dict[str, Any]) -> tuple[str, str]:
     return title, _html_page(title, body)
 
 
-def export_chat_html(name: str, messages: list[dict[str, Any]], exported_at: Optional[datetime] = None) -> str:
-    """A chat as one self-contained, readable HTML file (no scripts, no external images; files listed by name)."""
+EXPORT_CSS = (
+    "body{font-family:system-ui,sans-serif;max-width:780px;margin:2em auto;padding:0 1em;color:#222;line-height:1.45}"
+    "h1{font-size:1.4em}h2{font-size:1.15em;margin-top:2em}h3{font-size:.95em;color:#666;border-bottom:1px solid #ddd;"
+    "margin-top:1.6em}.meta{color:#888;font-size:.85em}.file{color:#555}.m{margin:.45em 0}.box{border:1px solid #ddd;"
+    "border-radius:8px;padding:.5em .8em;margin:.3em 0;display:inline-block}img.pic{display:block;max-width:100%;"
+    "max-height:420px;border-radius:8px;margin:.3em 0}audio,video{display:block;max-width:100%;margin:.3em 0}"
+    "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}h3{border-color:#333}.box{border-color:#333}}")
+
+
+def _export_message_html(m: dict[str, Any], files: dict[str, str]) -> str:
+    """One message in an export: text, its file (shown or linked when it's in the archive), poll, event, reactions."""
+    stamp = datetime.fromtimestamp(float(m.get("ts") or 0))
+    if m.get("deleted"):
+        body = "<i>(deleted)</i>"
+    else:
+        body = html_escape(m.get("text") or "").replace("\n", "<br>")
+        attach = m.get("attach")
+        if attach:
+            label = f'{html_escape(attach.get("name", ""))} ({html_escape(format_bytes(int(attach.get("size") or 0)))})'
+            rel = files.get(str(attach.get("content_id", "")))
+            if rel is None:
+                shown = f'<span class="file">📎 {label} <span class="meta">— not on this computer</span></span>'
+            else:
+                src = html_escape(quote(rel))
+                kind = "image" if attach.get("image") else ("audio" if is_voice_attachment(attach) else media_kind(rel))
+                shown = (f'<img class="pic" src="{src}" alt="{html_escape(attach.get("name", ""))}" loading="lazy">'
+                         if kind == "image" else f'<audio controls preload="none" src="{src}"></audio>' if kind == "audio"
+                         else f'<video controls preload="none" src="{src}"></video>' if kind == "video" else "")
+                shown += f'<a class="file" href="{src}">{"🎤" if is_voice_attachment(attach) else "📎"} {label}</a>'
+            body += ("<br>" if body else "") + shown
+        poll = m.get("poll")
+        if poll:
+            counts = poll.get("counts") or [0] * len(poll.get("options", []))
+            body += ('<div class="box">📊 <b>' + html_escape(poll.get("q", "")) + "</b><br>" + "<br>".join(
+                f"{html_escape(str(opt))} — {n}" for opt, n in zip(poll.get("options", []), counts)) + "</div>")
+        event = m.get("event")
+        if event:
+            when = datetime.fromtimestamp(int(event.get("when") or 0)).strftime("%d %B %Y %H:%M") if event.get("when") else ""
+            body += (f'<div class="box">📅 <b>{html_escape(event.get("title", ""))}</b> {html_escape(when)}'
+                     + (f" · {html_escape(event['where'])}" if event.get("where") else "")
+                     + f' <span class="meta">· {len(event.get("yes") or [])} going</span></div>')
+        if m.get("edited"):
+            body += ' <span class="meta">(edited)</span>'
+        reactions = m.get("reaction_text") or " ".join(
+            str(v) for k, v in (m.get("reactions") or {}).items() if k in ("theirs", "mine") and v)
+        if reactions:
+            body += f' <span class="meta">{html_escape(reactions)}</span>'
+    return (f'<p class="m"><span class="meta">{stamp.strftime("%H:%M")}</span> '
+            f'<b>{html_escape(m.get("author_label", ""))}</b>: {body}</p>')
+
+
+def export_chat_html(name: str, messages: list[dict[str, Any]], exported_at: Optional[datetime] = None,
+                     files: Optional[dict[str, str]] = None, channels: Optional[dict[str, str]] = None) -> str:
+    """A chat as one readable HTML page (no scripts, nothing from the internet). *files*: content id → the file's
+    place next to the page (an archive: pictures shown, audio and video playable); *channels*: a group's channel
+    ids → names (then one section per channel)."""
     when = (exported_at or datetime.now()).strftime("%d %B %Y %H:%M")
-    rows: list[str] = []
-    last_day = ""
+    files = files or {}
+
+    def run(rows_of: list[dict[str, Any]]) -> list[str]:
+        rows, last_day = [], ""
+        for m in rows_of:
+            day = datetime.fromtimestamp(float(m.get("ts") or 0)).strftime("%A, %d %B %Y")
+            if day != last_day:
+                rows.append(f"<h3>{html_escape(day)}</h3>")
+                last_day = day
+            rows.append(_export_message_html(m, files))
+        return rows
+
+    parts: list[str] = []
+    if channels is not None:
+        for cid in [""] + [c for c in channels if c]:
+            in_channel = [m for m in messages if str(m.get("channel") or "") == cid]
+            if in_channel:
+                parts.append(f"<h2># {html_escape(channels.get(cid) or 'general')}</h2>")
+                parts += run(in_channel)
+    else:
+        parts = run(messages)
+    shown = sum(1 for m in messages if (m.get("attach") or {}).get("content_id") in files)
+    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            f"<title>ZeroNode chat — {html_escape(name)}</title><style>{EXPORT_CSS}</style></head><body>"
+            f"<h1>{'👥' if channels is not None else '💬'} {html_escape(name)}</h1><p class=\"meta\">Exported from ZeroNode on "
+            f"{html_escape(when)} · {len(messages)} message(s)" + (f" · {shown} file(s) in the files folder" if files else "")
+            + ". This copy is NOT encrypted.</p>" + "".join(parts) + "</body></html>")
+
+
+def write_chat_archive(target: Path, name: str, messages: list[dict[str, Any]], file_path: Callable[[str], Optional[str]],
+                       channels: Optional[dict[str, str]] = None) -> dict[str, int]:
+    """💾 A chat with its files as one .zip: index.html (open it in any browser) + files/ (every picture, voice message
+    and file of the chat that is on this computer). Returns {"messages", "files", "missing", "bytes"}."""
+    files: dict[str, str] = {}
+    sources: list[tuple[str, Path]] = []
+    used: set[str] = set()
+    missing = 0
     for m in messages:
-        stamp = datetime.fromtimestamp(float(m.get("ts") or 0))
-        day = stamp.strftime("%A, %d %B %Y")
-        if day != last_day:
-            rows.append(f"<h2>{html_escape(day)}</h2>")
-            last_day = day
-        if m.get("deleted"):
-            text = "<i>(deleted)</i>"
-        else:
-            text = html_escape(m.get("text") or "").replace("\n", "<br>")
-            attach = m.get("attach")
-            if attach:
-                text += (("<br>" if text else "") + f'<span class="file">📎 {html_escape(attach.get("name", ""))} '
-                         f'({html_escape(format_bytes(int(attach.get("size") or 0)))})</span>')
-            if m.get("edited"):
-                text += ' <span class="meta">(edited)</span>'
-        rows.append(f'<p><span class="meta">{stamp.strftime("%H:%M")}</span> <b>{html_escape(m.get("author_label", ""))}'
-                    f"</b>: {text}</p>")
-    return ("<!doctype html><html><head><meta charset=\"utf-8\">"
-            f"<title>ZeroNode chat — {html_escape(name)}</title><style>"
-            "body{font-family:sans-serif;max-width:760px;margin:2em auto;padding:0 1em;color:#222;line-height:1.45}"
-            "h1{font-size:1.4em}h2{font-size:1em;color:#666;border-bottom:1px solid #ddd;margin-top:1.6em}"
-            ".meta{color:#888;font-size:.85em}.file{color:#555}</style></head><body>"
-            f"<h1>💬 {html_escape(name)}</h1><p class=\"meta\">Exported from ZeroNode on {html_escape(when)} · "
-            f"{len(messages)} message(s). This file is NOT encrypted.</p>" + "".join(rows) + "</body></html>")
+        attach = m.get("attach") or {}
+        cid = str(attach.get("content_id", ""))
+        if not cid or m.get("deleted") or cid in files:
+            continue
+        found = file_path(cid)
+        if not found or not Path(found).is_file():
+            missing += 1
+            continue
+        base = sanitize_filename(str(attach.get("name") or ""), "file.bin")
+        stem, dot, ext = base.rpartition(".") if "." in base else (base, "", "")
+        pick, n = base, 2
+        while pick.lower() in used:
+            pick = f"{stem} ({n}){dot}{ext}" if dot else f"{base} ({n})"
+            n += 1
+        used.add(pick.lower())
+        files[cid] = "files/" + pick
+        sources.append((files[cid], Path(found)))
+    page = export_chat_html(name, messages, files=files, channels=channels)
+    total = 0
+    partial = target.with_name(target.name + ".part")
+    try:
+        with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+            archive.writestr("index.html", page)
+            for rel, path in sources:
+                packed = media_kind(rel) or rel.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".7z"))
+                archive.write(path, rel, compress_type=zipfile.ZIP_STORED if packed else zipfile.ZIP_DEFLATED)
+                total += path.stat().st_size
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return {"messages": len(messages), "files": len(sources), "missing": missing, "bytes": total}
 
 
 def export_chat_text(name: str, messages: list[dict[str, Any]]) -> str:
@@ -16479,6 +17302,115 @@ def _switch_row(ctx: dict[str, Any], key: str, label: str, note: str = "") -> tu
     return label, value + (f'<br><span class="muted">{note}</span>' if note else "")
 
 
+def _klipy_section(ctx: dict[str, Any]) -> str:
+    settings = ctx.get("settings")
+    key = str(settings.get("klipy_key") or "") if settings is not None else ""
+    level = str(settings.get("klipy_filter") or "medium") if settings is not None else "medium"
+    klipy = ("<h3>🔎 KLIPY search (optional)</h3><p><b>KLIPY</b> adds search in KLIPY's big GIF library. ZeroNode asks KLIPY <b>through Tor</b> "
+             "on a circuit of its own (KLIPY never sees your IP), and the GIF you pick is sent like any picture — your "
+             "friends never contact KLIPY. KLIPY sees what you search, under a random id for this profile that isn't "
+             "linked to you.</p>"
+             + _kv_table((("KLIPY", (f'<b style="color:{COLOR_SUCCESS}">on</b> <span class="mono">{html_escape(key[:4])}…'
+                                     '</span> &nbsp;<a href="p2p://klipy/key">change the key</a> · '
+                                     '<a href="p2p://klipy/remove">turn off</a>') if key else
+                           '<span class="muted">off (optional)</span> &nbsp;<a href="p2p://klipy/key">turn on with your '
+                           'KLIPY key…</a><br><span class="muted">Free: make an account at klipy.com and create an app '
+                           "key in its partner panel (a test key allows 100 searches an hour).</span>"),
+                          ("Content filter", " · ".join(f"<b>{label}</b>" if value == level else
+                                                        f'<a href="p2p://klipy/filter/{value}">{label}</a>'
+                                                        for value, label in KLIPY_FILTERS)),
+                          ("Random id", '<a href="p2p://klipy/newid">use a new one</a> <span class="muted">— KLIPY '
+                                        "can't connect your searches before and after</span>"))))
+    return klipy
+
+
+def _gifs_body(ctx: dict[str, Any]) -> str:
+    """Settings → 🎞 GIFs: favourites (in the panel's order), every GIF with rename / ⭐ / hide, the ones you added,
+    the hidden ones — and optional KLIPY search."""
+    items = ctx.get("gif_items") or []
+    favs = [i for i in items if i["favorite"] and not i["hidden"]]
+    rest = [i for i in items if not i["favorite"] and not i["hidden"]]
+    hidden = [i for i in items if i["hidden"]]
+
+    def card(item: dict[str, Any], order: str = "") -> str:
+        gid = item["id"]
+        tools = [f'<a href="p2p://gifs/rename/{gid}" title="Rename">✏</a>',
+                 (f'<a href="p2p://gifs/unfav/{gid}" title="Not a favourite">★</a>' if item["favorite"]
+                  else f'<a href="p2p://gifs/fav/{gid}" title="Favourite: first in the GIF panel">☆</a>')]
+        if item["hidden"]:
+            tools = [f'<a href="p2p://gifs/unhide/{gid}">show again</a>']
+        elif item["kind"] == "added":
+            tools.append(f'<a href="p2p://gifs/delete/{gid}" title="Delete" class="danger">🗑</a>')
+        else:
+            tools.append(f'<a href="p2p://gifs/hide/{gid}" title="Hide from the GIF panel (the chat keeps it)">🙈</a>')
+        label = html_escape(item["name"]) or '<span class="muted">no name</span>'
+        return (f'<div class="sticker-card"><!--zn-gif:{gid}--><b>{label}</b><span class="sticker-tools">'
+                + order + " ".join(tools) + "</span></div>")
+
+    def grid(rows: list[dict[str, Any]], favourites: bool = False) -> str:
+        cards = []
+        for at, item in enumerate(rows):
+            order = ""
+            if favourites:
+                order = ((f'<a href="p2p://gifs/left/{item["id"]}" title="Earlier">◀</a> ' if at else "")
+                         + (f'<a href="p2p://gifs/right/{item["id"]}" title="Later">▶</a> ' if at < len(rows) - 1 else ""))
+            cards.append(card(item, order))
+        return '<div class="sticker-grid">' + "".join(cards) + "</div>"
+
+    parts = ['<p class="muted">The <b>GIF</b> button next to the message box shows these: ⭐ favourites first, then the '
+             "newest GIFs from your chats and the ones you added. Names help you find them with the panel's search. "
+             "Hiding a GIF only takes it out of the panel — the chat keeps it. Nothing here leaves this computer.</p>",
+             _link_list((("＋ Add GIFs…", "p2p://gifs/add"),))]
+    if not items:
+        parts.append('<p class="empty">No GIFs yet — GIFs you send or receive show up here, or add your own.</p>')
+    if favs:
+        parts.append(f"<h3>⭐ Favourites <span class=\"muted\">· {len(favs)}</span></h3>" + grid(favs, True))
+    if rest:
+        parts.append(f"<h3>🎞 Your GIFs <span class=\"muted\">· {len(rest)}</span></h3>" + grid(rest))
+    if hidden:
+        parts.append(f"<h3>🙈 Hidden <span class=\"muted\">· {len(hidden)}</span></h3>" + grid(hidden))
+    return "".join(parts) + _klipy_section(ctx)
+
+
+def _stickers_body(ctx: dict[str, Any]) -> str:
+    """Settings → 🏷 Stickers: every pack with its stickers — rename, reorder, move to another pack, delete."""
+    packs = ctx.get("sticker_packs") or []
+    total = sum(len(p["stickers"]) for p in packs)
+    top = _link_list((("＋ Add stickers…", "p2p://stickers/add"), ("＋ New pack…", "p2p://stickers/newpack")))
+    if not packs:
+        return ('<p class="empty">No stickers yet. Add your own pictures (GIFs stay animated), or click “🏷 save as '
+                'sticker” under a picture someone sent you.</p>' + top)
+    parts = [f'<p class="muted">{total} sticker(s) in {len(packs)} pack(s). Send them with 🏷 next to the message box; '
+             "names help you find them there. Deleting one here doesn't remove it from chats where you sent it.</p>",
+             top]
+    for index, pack in enumerate(packs):
+        key = quote(pack["name"], safe="")
+        moves = (([f'<a href="p2p://stickers/packup/{key}" title="Move the pack up">↑</a>'] if index else [])
+                 + ([f'<a href="p2p://stickers/packdown/{key}" title="Move the pack down">↓</a>'] if index < len(packs) - 1 else []))
+        parts.append(
+            f'<h3 class="sticker-pack">🏷 {html_escape(pack["name"])} <span class="muted">· {len(pack["stickers"])}</span></h3>'
+            '<p class="sticker-pack-tools">' + " · ".join(
+                [f'<a href="p2p://stickers/add/{key}">＋ add stickers</a>', f'<a href="p2p://stickers/packrename/{key}">✏ rename</a>']
+                + moves + [f'<a href="p2p://stickers/packdelete/{key}" class="danger">🗑 delete pack</a>']) + "</p>")
+        if not pack["stickers"]:
+            parts.append('<p class="muted">Empty — add stickers, or move some here.</p>')
+            continue
+        cards = []
+        for at, sticker in enumerate(pack["stickers"]):
+            sid = sticker["id"]
+            order = (([f'<a href="p2p://stickers/first/{sid}" title="First">⇤</a>',
+                       f'<a href="p2p://stickers/left/{sid}" title="Earlier">◀</a>'] if at else [])
+                     + ([f'<a href="p2p://stickers/right/{sid}" title="Later">▶</a>'] if at < len(pack["stickers"]) - 1 else []))
+            cards.append(
+                f'<div class="sticker-card"><!--zn-sticker:{sid}--><b>{html_escape(sticker["name"]) or "<span class=muted>no name</span>"}</b>'
+                '<span class="sticker-tools">' + " ".join(
+                    [f'<a href="p2p://stickers/rename/{sid}" title="Rename">✏</a>',
+                     f'<a href="p2p://stickers/move/{sid}" title="Move to another pack">📦</a>'] + order
+                    + [f'<a href="p2p://stickers/delete/{sid}" title="Delete" class="danger">🗑</a>']) + "</span></div>")
+        parts.append('<div class="sticker-grid">' + "".join(cards) + "</div>")
+    return "".join(parts)
+
+
 def _privacy_extras(ctx: dict[str, Any]) -> str:
     settings = ctx.get("settings")
     rows = (
@@ -16505,6 +17437,7 @@ def _privacy_extras(ctx: dict[str, Any]) -> str:
         if vault else (("🔒 Set a password…", "p2p://vault/set"),)
     return (
         "<h3>Who sees what</h3>" + _kv_table(rows)
+        + f'<p class="muted">🎞 GIF search with KLIPY: <a href="{page_address("settings_gifs")}">Settings → GIFs</a>.</p>'
         + "<h3>Password</h3><p>" + ("🔒 <b>Your profile is encrypted.</b> ZeroNode asks for the password at every start."
                                    if vault else "Your profile (keys, chats, friends, groups) is protected only by file "
                                    "permissions. Set a password to keep it encrypted on disk.")
@@ -16592,14 +17525,19 @@ def _identities_section(ctx: dict[str, Any]) -> str:
     rows = []
     for name, path in ctx.get("identities") or []:
         here = str(path) == current
-        rows.append(f"<tr><td>{'● ' if here else ''}<b>{html_escape(name)}</b></td>"
-                    f'<td class="mono">{html_escape(str(path))}</td><td>'
-                    + ("in use" if here else f'<a href="p2p://identity/switch/{quote(str(path), safe="")}">switch to it</a>')
+        key = quote(str(path), safe="")
+        main = str(path) == str(DEFAULT_PROFILE_HOME)
+        rows.append(f"<tr><td>{'● ' if here else ''}<b>{html_escape(profile_label(name, path))}</b></td>"
+                    f'<td class="mono">{html_escape(str(path))}</td><td nowrap>'
+                    + ("in use" if here else f'<a href="p2p://identity/switch/{key}">switch to it</a>'
+                       + ("" if main else f' · <a href="p2p://identity/delete/{key}" class="danger">🗑 delete</a>'))
                     + "</td></tr>")
     devices_html = _devices_section(ctx)
-    return (devices_html + "<h3>Identities</h3><p>Separate identities never share keys, friends or chats — for example one for a "
-            "public website and one for your friends. Switching restarts ZeroNode.</p>"
-            "<table>" + "".join(rows) + "</table>" + _link_list((("＋ New identity…", "p2p://identity/new"),))
+    return (devices_html + "<h3>Profiles</h3><p>Separate profiles never share keys, friends, groups or chats — for example "
+            "one for work and one for your friends, or one for a public website. Switch with 👤 at the bottom of the "
+            "sidebar; switching restarts ZeroNode. Deleting a profile asks you to type its name and can't be undone "
+            "(the one in use and the main profile can't be deleted here).</p>"
+            "<table>" + "".join(rows) + "</table>" + _link_list((("＋ New profile…", "p2p://identity/new"),))
             + "<h3>Full backup</h3><p>Your identity, friends, private chats, groups (keys and chats), settings, websites "
               "and blogs in one password-encrypted file — for a new computer or after a disk failure. Restoring creates a "
               "separate identity, so nothing is overwritten.</p>"
@@ -16982,6 +17920,55 @@ class AppWebBackend(WebBackend):
     def can_pick(self) -> bool:
         return getattr(self.app, "_native_pick", None) is not None
 
+    async def full_image(self, content_id: str) -> Optional[bytes]:
+        """🖼 A chat picture at viewing size for the zoomable viewer (made once, then kept next to its preview). Only
+        pictures that have a preview here — never any other file."""
+        if not _is_hex(content_id, 64):
+            return None
+        folder = ZERONODE_HOME / THUMBS_DIR
+        cache = folder / f"{content_id}.view"
+        with contextlib.suppress(OSError):
+            return cache.read_bytes()
+        if not (folder / f"{content_id}.png").is_file():
+            return None
+        path = self.file_path(content_id)
+        data = await asyncio.to_thread(make_view_image, path) if path is not None and \
+            path.suffix.lower() in IMAGE_SUFFIXES else None
+        if data is None:
+            return self.resource("img", content_id)   # (the preview, as big as it gets)
+        with contextlib.suppress(OSError):
+            cache.write_bytes(data)
+            os.chmod(cache, 0o600)
+        return data
+
+    async def stickers(self) -> dict[str, Any]:
+        return await self._ui(self.app._sticker_list)
+
+    async def sticker_send(self, iid: str, sticker_id: str) -> dict[str, Any]:
+        path = await self._ui(self.app._sticker_path, sticker_id)
+        if path is None:
+            return {"error": "That sticker isn't there anymore."}
+        return await self._ui(self.app._web_send, iid, "", path)
+
+    async def klipy_search(self, query: str, page: int) -> dict[str, Any]:
+        """🎞 The GIF panel: GIFs from your chats (first page) and KLIPY's (when there's a key)."""
+        local = await self._ui(self.app._local_gifs, query) if page <= 1 else []
+        remote = await self.app._klipy_search(query, page)
+        return dict(remote, local=local)
+
+    async def klipy_send(self, iid: str, slug: str, cid: str = "") -> dict[str, Any]:
+        """🎞 The GIF picked in the GIF panel: one from your chats again, or KLIPY's through Tor — sent like any picture."""
+        if cid:
+            path = await self._ui(self.app._local_gif_path, cid)
+            if path is None:
+                return {"error": "That GIF isn't on this computer anymore."}
+        else:
+            try:
+                path = await self.app._klipy_fetch(slug)
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"Couldn't get that GIF: {exc}"}
+        return await self._ui(self.app._web_send, iid, "", path)
+
     def icon_png(self, size: int) -> Optional[bytes]:
         """ZeroNode's icon for a phone's home screen (made once per size)."""
         cache = self.__dict__.setdefault("_icons", {})
@@ -17012,8 +17999,10 @@ class AppWebBackend(WebBackend):
             return None
         return await asyncio.get_running_loop().run_in_executor(None, hook, kind, str(initial or "")[:300])
 
-    async def state(self) -> dict[str, Any]:
+    async def state(self, since: str = "") -> dict[str, Any]:
         app = self.app
+        notices = list(app.__dict__.get("_notices", []))
+        after = int(since) if since.isdigit() else -1
         connected = sum(1 for p in app.peers.all() if p.state == "authenticated")
         today = {}
         with contextlib.suppress(Exception):
@@ -17023,7 +18012,9 @@ class AppWebBackend(WebBackend):
             nav_digest = hashlib.sha256(json.dumps(self.nav_items(), sort_keys=True).encode()).hexdigest()[:16]
         return {"unread": app.friends.total_unread(), "history": list(getattr(app, "_traffic_hist", [])),
                 "peers": connected, "tor": bool(app.stats.tor_available), "mode": app.stats.mode, "today": today,
-                "nav_digest": nav_digest, **self._look()}
+                "nav_digest": nav_digest, **self._look(),
+                "notices": [[tag, text] for seq, tag, text in notices if after >= 0 and seq > after],
+                "notice_seq": notices[-1][0] if notices else 0}
 
     async def site(self, url: str, resource: bool, local: bool = False) -> tuple[int, str, bytes, str]:
         """A ZeroNode website, for the new interface: (status, type, body, redirect-to)."""
@@ -17133,8 +18124,19 @@ class AppWebBackend(WebBackend):
     def resource(self, kind: str, key: str) -> Optional[bytes]:
         key = key.strip("/")
         if kind == "img" and _is_hex(key, 64):
+            for name in (f"{key}.anim", f"{key}.png"):   # a GIF plays (its animated preview); others: the picture
+                with contextlib.suppress(OSError):
+                    return (ZERONODE_HOME / THUMBS_DIR / name).read_bytes()
+        if kind == "gif":
+            item = self.app._gif_library().find(key)
             with contextlib.suppress(OSError):
-                return (ZERONODE_HOME / THUMBS_DIR / f"{key}.png").read_bytes()
+                return item["preview"].read_bytes() if item is not None and item["preview"].stat().st_size < 8_000_000 else None
+            return None
+        if kind == "sticker":
+            found = self.app._sticker_book().find(key)
+            with contextlib.suppress(OSError):
+                return found["path"].read_bytes() if found is not None and found["path"].stat().st_size < 4_000_000 else None
+            return None
         if kind == "qr":
             return self.app._qr_cache.get(key, (None, None))[1]
         if kind == "emoji":
@@ -17191,6 +18193,7 @@ class AppWebBackend(WebBackend):
             nodes["groups_root"]["children"].append({
                 "iid": f"group:{g.group_id}", "label": g.name, "avatar": g.name[:1].upper() or "#", "square": True,
                 "column": True, "staff": g_state["book"].can(app.node_id, "channels"),
+                "last": app._group_last_page(g.group_id, g_state),   # a click opens the channel you were in last
                 "channels": [{"iid": f"group:{g.group_id}:chat:{cid}", "label": c["name"], "who": c["who"]}
                              for cid, c in g_state["channels"].items()],
                 "children": [{"iid": f"group:{g.group_id}:{part}", "label": label, "icon": icon, "children": []}
@@ -17224,8 +18227,10 @@ class AppWebBackend(WebBackend):
     def info(self) -> dict[str, Any]:
         name = self.app.friends.profile_name or ""
         settings = self.app.settings
+        profiles = [{"name": profile_label(label, path), "id": quote(str(path), safe=""),
+                     "current": str(path) == str(ZERONODE_HOME)} for label, path in list_identities()]
         return {"title": f"ZeroNode — {name}" if name else "ZeroNode", "version": __version__,
-                "device": self.app._device_name(), **self._look(),
+                "device": self.app._device_name(), **self._look(), "profiles": profiles,
                 "start": "legal" if int(settings.get("legal_accepted") or 0) < LEGAL_VERSION else settings.get("start_page")}
 
     def _look(self) -> dict[str, Any]:
@@ -17465,6 +18470,10 @@ def render_page(iid: str, ctx: dict[str, Any]) -> tuple[str, str]:
         return "Notifications", _html_page("Notifications", _notifications_body(ctx))
     if iid == "settings_files":
         return "Files & downloads", _html_page("Files & downloads", _network_extras(ctx))
+    if iid == "settings_stickers":
+        return "Stickers", _html_page("Stickers", _stickers_body(ctx))
+    if iid == "settings_gifs":
+        return "GIFs", _html_page("GIFs", _gifs_body(ctx))
     if iid == "settings_web":
         return "Web interface", _html_page("Web interface", _web_ui_section(ctx))
     if iid == "settings_doctor":
@@ -17579,6 +18588,8 @@ TREE_STRUCTURE: tuple[tuple[str, Optional[str], str], ...] = (
     ("settings_notifications", "settings", "🔔 Notifications"),
     ("settings_files", "settings", "📂 Files & downloads"),
     ("settings_appearance", "settings", "🎨 Layout & look"),
+    ("settings_stickers", "settings", "🏷 Stickers"),
+    ("settings_gifs", "settings", "🎞 GIFs"),
     ("settings_web", "settings", "🖥 Web interface"),
     ("settings_network", "settings", "🌐 Network & Tor"),
     ("settings_updates", "settings", "⬆ Updates"),
@@ -17608,7 +18619,7 @@ PAGE_ALIASES = {
     "friends": "friends", "chat": "chats", "messages": "chats",
     "groups": "groups_root", "settings": "settings", "identity": "settings_identity",
     "network": "settings_network", "privacy": "settings_privacy",
-    "notifications": "settings_notifications", "webui": "settings_web", "downloads-folder": "settings_files",
+    "notifications": "settings_notifications", "webui": "settings_web", "stickers": "settings_stickers", "gifs": "settings_gifs", "downloads-folder": "settings_files",
     "appearance": "settings_appearance", "look": "settings_appearance", "transport": "settings_privacy",
     "tor": "settings_privacy", "updates": "settings_updates", "about": "net", "help": "help", "?": "help",
     "legal": "legal", "license": "legal", "licenses": "legal",
@@ -18409,6 +19420,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         )
         self.discovery.onion_disclosure = self._may_disclose_onion
         self.session.roam_policy = self._roam_allowed
+        self.session.own_onion = lambda: getattr(getattr(self, "tor", None), "onion_address", None)
         self.session.on_desync = self._on_session_desync
         self.session.on_dialed = lambda address, peer: (
             self.runtime.submit(self._apply_pending_friend(peer, address)) if address in self._pending_friend_addrs else
@@ -18424,6 +19436,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.discovery.add_post_listener(self._on_group_post)
         self.discovery.add_policy_listener(self._on_group_policy)
         self.discovery.add_group_peer_listener(self._sync_group_with_peer)
+        self.discovery.on_rekey = self._on_group_rekeyed
         self.discovery.unlisted = bool(getattr(args, "unlisted", False))
         self._group_fingerprint = ""
         self.seed_stats = SeedStats(ZERONODE_HOME)
@@ -18445,6 +19458,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._device_tokens: dict[str, float] = {}         # link codes we showed: token -> expires (one use each)
         self._pending_device_links: dict[str, str] = {}    # "host:port" -> token: link to that device once connected
         self.settings = AppSettings(ZERONODE_HOME)
+        with contextlib.suppress(Exception):
+            upgrade_look_defaults(self.settings)   # (once: chat bubbles became the default)
         self._apply_downloads_dir()  # (the folder chosen in the settings)
         self._reveal_until = 0.0
         self._reveal_token = ""
@@ -18483,7 +19498,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._share_wake = threading.Event()
         clean_hash_cache()
         self._folder_sent: dict[str, tuple[str, float]] = {}
-        self._voice_target: Optional[tuple[str, str]] = None
+        self._voice_target: Optional[tuple[str, str, str]] = None
         self._restart_home: Optional[Path] = None
         self._reply_to: Optional[tuple[str, str, str]] = None  # (friend, message id, preview) for the next message
         self.sites = SiteManager(ZERONODE_HOME)
@@ -18819,6 +19834,29 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._sync_peer_tree()
         self._load_page(f"group:{rec.group_id}")
 
+    def _join_invite_link(self, uri: str) -> None:
+        """A click on a group invite in a chat: already in it → open it; otherwise ask, join, and open it."""
+        gid = group_id_from_join_uri(uri)
+        if not gid:
+            self.log("err", "This group invite is incomplete — ask for a fresh one.")
+            return
+        name = clean_display_name(unquote((parse_qs(urlparse(uri).query).get("name") or [""])[0])) or "this group"
+        if self.groups.get(gid) is not None:
+            self.log("sys", f"You're already in '{name}'.")
+            self._load_page(f"group:{gid}")
+            return
+        if TK_AVAILABLE or getattr(self, "_web_asking", False):
+            from tkinter import messagebox
+            if not messagebox.askyesno("Join the group?", f"Join the private group '{name}'?\n\nIts members will see "
+                                       "you in the member list and can read what you write there.", parent=self):
+                return
+        rec = self._join_group_core(uri)
+        if rec is None:
+            return
+        with contextlib.suppress(*TCL_ERRORS, AttributeError):
+            self._build_sidebar()
+        self._load_page(f"group:{rec.group_id}")
+
     def _join_group_core(self, uri: str) -> Optional[GroupRecord]:
         if uri.strip().startswith(self.TICKET_PREFIX):
             self._join_with_ticket(uri.strip())
@@ -19011,6 +20049,25 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             self._post_log("net", f"Announced governance change to {sent} peer(s).")
         else:
             self._post_log("sys", "Saved — members get this change when they're next online (nobody is connected now).")
+
+    async def _removal_task(self, group_id: str, envelope: dict[str, Any]) -> None:
+        """Someone was removed here: tell the members, then (owner) change the key — in this order."""
+        await self._gossip_governance_task(group_id, envelope)
+        self.discovery.rekey_if_due(group_id, force=True)
+
+    def _on_group_rekeyed(self, group_id: str) -> None:
+        """The key changed because someone was removed: limited invite links made before are dead too — the removed
+        person may have one, and it would hand them the new key (asyncio thread)."""
+        tickets = dict(self.settings.get("invite_tickets"))
+        kept = {token: t for token, t in tickets.items() if t.get("group") != group_id}
+        if len(kept) != len(tickets):
+            self.settings.set("invite_tickets", kept)
+            self._post_log("sys", f"🎟 {len(tickets) - len(kept)} limited invite link(s) of this group were revoked too.")
+        self.runtime.post_to_ui(self._refresh_group_page, group_id)
+
+    def _refresh_group_page(self, group_id: str) -> None:
+        if self._current_iid.startswith(f"group:{group_id}"):
+            self._reload_current_page()
 
     def _sync_group_posts(self, group_id: str) -> None:
         """Re-announce the group and ask all peers for anything we are missing."""
@@ -20505,9 +21562,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             inline[cid] = str(target)
             self.settings.set("inline_files", dict(list(inline.items())[-500:]))
             if attach.get("image"):
-                png = make_thumbnail_png(target)
-                if png is not None:
-                    (self._thumb_dir() / f"{cid}.png").write_bytes(png)
+                self._store_thumbs(cid, target)
 
     @staticmethod
     def _dm_payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -20965,6 +22020,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
     def _schedule_check(self) -> None:
         """Every 20 s: send what's due and ring the reminders (also what came due while ZeroNode was off)."""
         self._schedule_due()
+        with contextlib.suppress(Exception):
+            self._backfill_animations()   # (once per start)
         with contextlib.suppress(*TCL_ERRORS):
             self.after(20_000, self._schedule_check)
 
@@ -21717,8 +22774,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                                      "friends, chats and groups both ways.")
                 self._after_device_change(peer)
         elif kind == "devices":
-            certs = [c for c in message.get("certs") or [] if isinstance(c, dict)][:64]
-            revokes = [r for r in message.get("revokes") or [] if isinstance(r, dict)][:64]
+            certs, revokes = ([c for c in value if isinstance(c, dict)][:64] if isinstance(value, list) else []
+                              for value in (message.get("certs"), message.get("revokes")))
             nodes = {c.get("owner") for c in certs} | {c.get("device") for c in certs} | {nid}
             for friend_id in [n for n in nodes if isinstance(n, str) and self.friends.is_friend(n) and n not in devices]:
                 if friend_id == nid or nid in linked_devices_of(friend_id, certs, revokes):
@@ -21735,6 +22792,10 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 remaining = dict(devices)
                 remaining.pop(nid, None)
                 self.settings.set("my_devices", remaining)
+                # Kept and passed on to our friends — they don't know that device itself, so they learn it from us.
+                revoked = dict(self.settings.get("device_revoked"))
+                revoked[nid] = revoke
+                self.settings.set("device_revoked", dict(list(revoked.items())[-64:]))
                 self._post_log("sys", f"📱 “{devices[nid].get('name', '')}” unlinked this computer.")
                 self._after_device_change()
         elif kind == "device_sync":
@@ -21819,23 +22880,40 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         return True
 
     def _export_chat(self, chat: str) -> None:
+        """💾 Export: a .zip with a readable page and every file (default), one .html page, or plain text."""
         from tkinter import filedialog
         name, messages = chat_messages_for(chat, self._page_context())
         if not name:
             return
+        channels: Optional[dict[str, str]] = None
+        group = self.groups.get(chat.partition(":")[2]) if chat.startswith("group:") else None
+        if group is not None:
+            channels = {"": "general", **{cid: c["name"] for cid, c in group_chat_state(group, self.groups)["channels"].items()}}
         safe = sanitize_filename(f"ZeroNode chat - {name} - {datetime.now():%Y-%m-%d}", "ZeroNode chat")
         path = filedialog.asksaveasfilename(
-            parent=self, title="Export the chat (the file is NOT encrypted)", initialfile=safe + ".html",
-            defaultextension=".html", filetypes=[("Web page", "*.html"), ("Plain text", "*.txt")])
+            parent=self, title="Export the chat (the copy is NOT encrypted)", initialfile=safe + ".zip",
+            defaultextension=".zip", filetypes=[("Archive with every file", "*.zip"), ("Web page (no files)", "*.html"),
+                                                ("Plain text", "*.txt")])
         if not path:
             return
-        text = export_chat_text(name, messages) if path.lower().endswith(".txt") else export_chat_html(name, messages)
+        target = Path(path)
         try:
-            Path(path).write_text(text, encoding="utf-8")
+            if target.suffix.lower() == ".txt":
+                target.write_text(export_chat_text(name, messages), encoding="utf-8")
+                done = f"{len(messages)} message(s)"
+            elif target.suffix.lower() in (".html", ".htm"):
+                target.write_text(export_chat_html(name, messages, channels=channels), encoding="utf-8")
+                done = f"{len(messages)} message(s)"
+            else:
+                if target.suffix.lower() != ".zip":
+                    target = target.with_name(target.name + ".zip")
+                stats = write_chat_archive(target, name, messages, self._content_path, channels)
+                done = (f"{stats['messages']} message(s) and {stats['files']} file(s) ({format_bytes(stats['bytes'])})"
+                        + (f"; {stats['missing']} file(s) weren't on this computer" if stats["missing"] else ""))
         except OSError as exc:
             self.log("err", f"Couldn't save the chat: {exc}")
             return
-        self.log("ok", f"💾 Saved {len(messages)} message(s) to {path} — that file isn't encrypted; keep it somewhere safe.")
+        self.log("ok", f"💾 Saved {done} to {target} — that copy isn't encrypted; keep it somewhere safe.")
 
     def _handle_set_action(self, segments: list[str]) -> bool:
         """p2p://set/<key>/<value> (Tk thread)."""
@@ -22007,11 +23085,16 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         action = segments[0] if segments else ""
         if action == "new":
             from tkinter import simpledialog
-            name = simpledialog.askstring("New identity", "A name for the new identity (only you see it):", parent=self)
+            name = simpledialog.askstring("New profile", "A name for the new profile — for example Work (only you see "
+                                          "it). It gets its own identity, friends, groups and chats; ZeroNode restarts "
+                                          "with it.", parent=self)
             slug = re.sub(r"[^a-z0-9-]+", "-", (name or "").lower()).strip("-")[:32]
             if not slug:
                 return True
             target = IDENTITIES_DIR / slug
+            if target.exists() or slug == "main":
+                self.log("err", f"There's already a profile called {slug} — pick it from the list, or use another name.")
+                return True
             target.mkdir(parents=True, exist_ok=True)
             self._switch_identity(target)
         elif action == "backup":
@@ -22022,7 +23105,39 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             target = Path(segments[1])
             if any(str(path) == str(target) for _n, path in list_identities()):
                 self._switch_identity(target)
+        elif action == "delete" and len(segments) > 1:
+            self._delete_identity(Path(segments[1]))
         return True
+
+    def _delete_identity(self, target: Path) -> None:
+        """🗑 Delete one of your other profiles — after typing its name. Can't be undone."""
+        from tkinter import simpledialog
+        listed = {str(path): name for name, path in list_identities()}
+        if str(target) not in listed:
+            self.log("err", "That profile isn't in the list anymore.")
+            return
+        label = profile_label(listed[str(target)], target)
+        problem = profile_delete_problem(target)
+        if problem:
+            self.log("err", f"Can't delete '{label}': {problem}.")
+            return
+        typed = simpledialog.askstring(
+            "Delete profile", f"This deletes the profile '{label}' for good: its identity (keys and address), friends, "
+            "chats, groups, websites, stickers and downloads. Nobody can bring it back — to keep a copy, switch to it "
+            "and use 💾 Back up everything first. (Downloads saved to a folder you chose elsewhere stay there.)\n\n"
+            f"Type the profile's name to confirm: {label}", parent=self)
+        if typed is None:
+            return
+        if typed.strip().lower() != label.lower():
+            self.log("err", f"Not deleted — the name didn't match '{label}'.")
+            return
+        try:
+            count = delete_profile(target)
+        except (ValueError, OSError) as exc:
+            self.log("err", f"Couldn't delete '{label}': {exc}.")
+            return
+        self.log("ok", f"🗑 Profile '{label}' deleted ({count} private files overwritten first).")
+        self._reload_current_page()
 
     def _switch_identity(self, home: Path) -> None:
         self.log("sys", f"Switching identity — restarting with {home} …")
@@ -23461,7 +24576,24 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                                                        group.secret_epoch)
             desc = str(listing.get("desc", ""))
             out.append(("group", gid, group.name, desc, extract_keywords([group.name, desc]), extra, listed))
+        # Deleted sites and groups we left: keep publishing "no longer listed", or the last listed card would stay in
+        # everyone's search (ours included) until it expires
+        present = {f"{kind}:{item_id}" for kind, item_id, *_rest in out}
+        for key in dict(self.settings.get("card_versions")):
+            kind, _sep, item_id = key.partition(":")
+            if kind in ("site", "group") and item_id and key not in present:
+                out.append((kind, item_id, "(no longer listed)", "", [], {}, False))  # (a fixed title: no re-signing)
         return out
+
+    def _live_cards(self, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Search results without sites their owner has deleted (their signed 'deleted' version reached us)."""
+        def deleted(card: dict[str, Any]) -> bool:
+            if card.get("type") != "site":
+                return False
+            if card["owner"] == self.node_id:
+                return self.sites.get(card["id"]) is None
+            return (self.site_seeds.head(card["owner"], card["id"]) or {}).get("state") == "deleted"
+        return [c for c in cards if not deleted(c)]
 
     def _publish_cards(self, force: bool = False) -> int:
         """(Re)sign our search cards when something changed (or daily) and share them. Worker thread."""
@@ -24008,16 +25140,211 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return {p.stem for p in self._thumb_dir().glob("*.png") if _is_hex(p.stem, 64)}
         return set()
 
+    def _store_thumbs(self, content_id: str, path: Path) -> bool:
+        """A chat picture's previews: <id>.png (the first frame — the classic window, lists) and, for a GIF or an
+        animated WebP, <id>.anim that plays in the new window and the web interface. Any thread."""
+        png = make_thumbnail_png(path)
+        if png is None:
+            return False
+        folder = self._thumb_dir()
+        anim = make_animated_preview(path) if path.suffix.lower() in (".gif", ".webp") else None
+        with contextlib.suppress(OSError):
+            for name, data in ((f"{content_id}.anim", anim), (f"{content_id}.png", png)):
+                if data is not None:   # (plain files, like before: the viewer reads them as they are)
+                    target = folder / name
+                    target.write_bytes(data)
+                    os.chmod(target, 0o600)
+            if anim is None and path.suffix.lower() in (".gif", ".webp"):
+                (folder / f"{content_id}.still").touch()   # checked: not animated
+        return True
+
+    def _backfill_animations(self) -> None:
+        """GIFs that arrived before animated previews existed: make theirs once, in the background."""
+        if getattr(self, "_anim_backfill", False):
+            return
+        self._anim_backfill = True
+        folder = self._thumb_dir()
+        todo = []
+        with contextlib.suppress(OSError):
+            for png in folder.glob("*.png"):
+                cid = png.stem
+                if _is_hex(cid, 64) and not (folder / f"{cid}.anim").exists() and not (folder / f"{cid}.still").exists():
+                    found = self._content_path(cid)
+                    if found and Path(found).suffix.lower() in (".gif", ".webp"):
+                        todo.append((cid, Path(found)))
+
+        def _work() -> None:
+            for cid, path in todo[:500]:
+                if path.is_file():
+                    self._store_thumbs(cid, path)
+            if todo:
+                self.runtime.post_to_ui(self._media_ready, todo[0][0])
+
+        threading.Thread(target=_work, name="zeronode-anim", daemon=True).start()
+
+    # -- 🎞 GIF search (KLIPY) ---------------------------------------------------------
+    def _klipy_customer(self) -> str:
+        customer = str(self.settings.get("klipy_customer") or "")
+        if not re.fullmatch(r"[0-9a-f-]{36}", customer):
+            customer = str(_uuid.uuid4())   # random, per profile: never your node id
+            self.settings.set("klipy_customer", customer)
+        return customer
+
+    async def _klipy_get(self, url: str, max_bytes: int, timeout: float) -> tuple[int, bytes]:
+        return await tor_https_get(self.tor, url, max_bytes=max_bytes, timeout=timeout, isolation_key=KLIPY_ISOLATION,
+                                   user_agent=UPDATE_HTTP_USER_AGENT, headers={"Accept": "application/json, image/*"})
+
+    async def _klipy_search(self, query: str, page: int = 1) -> dict[str, Any]:
+        """Search KLIPY (or its trending GIFs) through Tor; previews come back as data for the page. Asyncio thread."""
+        key = klipy_key(self.settings)
+        if not key:
+            return {"nokey": True}
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,160}", key):
+            return {"error": "The KLIPY key in Settings → GIFs doesn't look right — paste it again."}
+        params: dict[str, Any] = {"page": max(1, min(int(page), 50)), "per_page": KLIPY_PER_PAGE,
+                                  "customer_id": self._klipy_customer(), "format_filter": "gif,webp,jpg",
+                                  "content_filter": str(self.settings.get("klipy_filter") or "medium")}
+        query = clean_chat_text(query).strip()[:100]
+        if query:
+            params["q"] = query
+        url = f"{KLIPY_API}{key}/gifs/{'search' if query else 'trending'}?{urlencode(params)}"
+        try:
+            status, body = await self._klipy_get(url, 3 * 1024 * 1024, 60.0)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"KLIPY couldn't be reached through Tor ({str(exc)[:120] or 'no answer'}). Is Tor connected?"}
+        if status in (401, 403):
+            return {"error": "KLIPY didn't accept the key. Check it in Settings → GIFs."}
+        if status == 429:
+            return {"error": "KLIPY's limit for this key is reached for now (a test key allows 100 searches an hour)."}
+        if status != 200:
+            return {"error": f"KLIPY answered with an error (HTTP {status})."}
+        try:
+            items, more = klipy_items(json.loads(body.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            return {"error": "KLIPY's answer couldn't be read."}
+        gate = asyncio.Semaphore(6)
+
+        async def preview(item: dict[str, Any]) -> str:
+            async with gate:
+                try:
+                    code, data = await self._klipy_get(item["preview"], KLIPY_PREVIEW_MAX, 45.0)
+                except Exception:  # noqa: BLE001 - that one just isn't shown
+                    return ""
+            mime = sniff_image_mime(data) if code == 200 else ""
+            return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}" if mime else ""
+
+        shown = await asyncio.gather(*(preview(item) for item in items))
+        picks = self.__dict__.setdefault("_klipy_picks", {})
+        out = []
+        for item, image in zip(items, shown):
+            if image:
+                picks[item["slug"]] = item
+                out.append({"slug": item["slug"], "title": item["title"], "img": image})
+        for old in list(picks)[:-400]:
+            picks.pop(old, None)
+        return {"items": out, "has_next": more}
+
+    def _gif_library(self) -> GifLibrary:
+        return GifLibrary(ZERONODE_HOME, self._thumb_dir(), self._content_path)
+
+    def _local_gifs(self, query: str = "") -> list[dict[str, Any]]:
+        """🎞 Your GIFs for the panel — ⭐ favourites first, then the newest from your chats and the ones you added —
+        matching *query* by name. Nothing leaves this computer. UI thread."""
+        words = [w for w in re.findall(r"[^\W_]+", query.lower()) if w]
+        out = []
+        for item in self._gif_library().items():
+            if words and not all(w in item["name"].lower() for w in words):
+                continue
+            out.append({"cid": item["id"], "title": item["name"] or "GIF", "fav": item["favorite"],
+                        "img": f"/res/gif/{item['id']}"})
+            if len(out) >= LOCAL_GIFS_MAX:
+                break
+        return out
+
+    def _local_gif_path(self, gif_id: str) -> Optional[Path]:
+        """A GIF from your library, to send — only one that's in it (shown in the panel)."""
+        found = self._gif_library().find(gif_id)
+        return found["path"] if found is not None and found["path"].is_file() else None
+
+    def _handle_gifs_action(self, segments: list[str]) -> bool:
+        """p2p://gifs/… — Settings → 🎞 GIFs."""
+        from tkinter import messagebox, simpledialog
+        library = self._gif_library()
+        action, arg = segments[0], (segments[1] if len(segments) > 1 else "")
+        found = library.find(arg) if action != "add" else None
+        if action != "add" and found is None:
+            self.log("err", "That GIF isn't there anymore.")
+        elif action == "add" and filedialog is not None:
+            files = filedialog.askopenfilenames(title="Add GIFs", parent=self,
+                                                filetypes=[("GIFs", "*.gif *.webp"), ("All files", "*")])
+            added = [library.add(Path(f)) for f in files or ()]
+            count = sum(1 for a in added if a)
+            if files:
+                self.log("ok" if count else "err", f"🎞 {count} GIF(s) added." if count else
+                         "🎞 Those files aren't GIFs (or animated WebP) ZeroNode can use (up to 15 MB each).")
+        elif action == "rename":
+            name = simpledialog.askstring("Rename GIF", "A name for this GIF — the GIF panel's search finds it by this "
+                                          "name. Empty: its file name.", initialvalue=found["name"], parent=self)
+            if name is not None:
+                library.rename(arg, name)
+        elif action in ("fav", "unfav"):
+            library.favorite(arg, action == "fav")
+        elif action in ("left", "right"):
+            library.shift(arg, -1 if action == "left" else 1)
+        elif action in ("hide", "unhide"):
+            library.hide(arg, action == "hide")
+        elif action == "delete" and found["kind"] == "added":
+            if messagebox.askyesno("Delete GIF", f"Delete {found['name'] or 'this GIF'} from your GIFs? (Chats where "
+                                   "you sent it keep it.)", parent=self):
+                library.delete(arg)
+        self._reload_current_page()
+        return True
+
+    async def _klipy_fetch(self, slug: str) -> Path:
+        """The GIF picked from a search, downloaded through Tor into the profile (it's shared from there). Only a GIF
+        that a search here offered — never any other address."""
+        item = self.__dict__.get("_klipy_picks", {}).get(slug)
+        if item is None:
+            raise RuntimeError("search again — that GIF isn't from a recent search")
+        status, data = await self._klipy_get(item["send"], MEME_AUTO_FETCH_MAX, 120.0)
+        mime = sniff_image_mime(data) if status == 200 else ""
+        if mime not in ("image/gif", "image/webp"):
+            raise RuntimeError(f"KLIPY didn't send a GIF (HTTP {status})")
+        folder = ZERONODE_HOME / "klipy"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = sanitize_filename(item["title"].replace(" ", "-")[:50], "gif").strip(".-") or "gif"
+        target = folder / f"{name}-{slug[:24]}{'.gif' if mime == 'image/gif' else '.webp'}"
+        target.write_bytes(data)
+        return target
+
+    def _handle_klipy_action(self, segments: list[str]) -> bool:
+        """p2p://klipy/{key,remove,filter/<level>,newid} — Settings → GIFs → KLIPY search."""
+        action = segments[0] if segments else ""
+        if action == "key":
+            from tkinter import simpledialog
+            key = simpledialog.askstring("KLIPY key", "Paste your KLIPY app key (make one for free in KLIPY's partner "
+                                         "panel — klipy.com). It stays in this profile.", parent=self)
+            key = (key or "").strip()
+            if key and re.fullmatch(r"[A-Za-z0-9_-]{8,160}", key):
+                self.settings.set("klipy_key", key)
+                self.log("ok", "🎞 KLIPY is on — the GIF button searches it after the GIFs from your chats.")
+            elif key:
+                self.log("err", "That doesn't look like a KLIPY key (letters, digits, - and _).")
+        elif action == "remove":
+            self.settings.set("klipy_key", "")
+            self.log("sys", "🎞 KLIPY is off and your key is removed — the GIF button shows the GIFs from your chats.")
+        elif action == "filter" and len(segments) > 1 and segments[1] in dict(KLIPY_FILTERS):
+            self.settings.set("klipy_filter", segments[1])
+        elif action == "newid":
+            self.settings.set("klipy_customer", str(_uuid.uuid4()))
+            self.log("sys", "🎞 KLIPY gets a new random id from now on (your recent GIFs there start over).")
+        self._reload_current_page()
+        return True
+
     def _make_thumb_async(self, content_id: str, path: Path) -> None:
         def _work() -> None:
-            png = make_thumbnail_png(path)
-            if png is None:
-                return
-            with contextlib.suppress(OSError):
-                target = self._thumb_dir() / f"{content_id}.png"
-                target.write_bytes(png)
-                os.chmod(target, 0o600)
-            self.runtime.post_to_ui(self._media_ready, content_id)
+            if self._store_thumbs(content_id, path):
+                self.runtime.post_to_ui(self._media_ready, content_id)
 
         threading.Thread(target=_work, name="zeronode-thumb", daemon=True).start()
 
@@ -24561,23 +25888,124 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _sticker_packs(self) -> dict[str, list[Path]]:
-        packs: dict[str, list[Path]] = {}
-        with contextlib.suppress(OSError):
-            for folder in sorted(p for p in self._sticker_dir().iterdir() if p.is_dir()):
-                packs[folder.name] = sorted(folder.glob("*.png"))[:120]
-        return packs
+    def _sticker_book(self) -> StickerBook:
+        return StickerBook(self._sticker_dir())
 
-    def _add_stickers(self, pack: str, sources: list[Path]) -> int:
-        """Re-encode images as small PNG stickers (metadata dropped) into a pack."""
-        folder = self._sticker_dir() / (re.sub(r"[^A-Za-z0-9 _-]+", "", pack).strip() or "My stickers")
+    def _sticker_packs(self) -> dict[str, list[Path]]:
+        """{pack: [sticker files]} in the order you arranged them (Settings → Stickers)."""
+        return {p["name"]: [s["path"] for s in p["stickers"]] for p in self._sticker_book().packs()}
+
+    def _sticker_list(self) -> dict[str, Any]:
+        """🏷 The sticker panel: recently sent first, then every pack in your order (UI thread)."""
+        packs = self._sticker_book().packs()
+        by_id = {s["id"]: s for p in packs for s in p["stickers"]}
+
+        def row(sticker: dict[str, Any]) -> dict[str, Any]:
+            return {"id": sticker["id"], "name": sticker["name"], "img": f"/res/sticker/{sticker['id']}"}
+        recent = [by_id[i] for i in self.settings.get("sticker_recent") if i in by_id][:STICKER_RECENT_MAX]
+        out = ([{"name": "Recent", "recent": True, "stickers": [row(s) for s in recent]}] if recent else []) + \
+            [{"name": p["name"], "stickers": [row(s) for s in p["stickers"]]} for p in packs]
+        return {"packs": out}
+
+    def _sticker_path(self, sticker_id: str) -> Optional[Path]:
+        """A sticker to send (and it moves to the front of Recent)."""
+        found = self._sticker_book().find(sticker_id)
+        if found is None:
+            return None
+        recent = [sticker_id] + [i for i in self.settings.get("sticker_recent") if i != sticker_id]
+        self.settings.set("sticker_recent", recent[:STICKER_RECENT_MAX])
+        return found["path"]
+
+    def _sticker_recent_follow(self, renamed: dict[str, str]) -> None:
+        """A sticker moved (its id follows its pack): it stays in Recent."""
+        self.settings.set("sticker_recent", [renamed.get(i, i) for i in self.settings.get("sticker_recent")])
+
+    def _ask_sticker_pack(self, title: str, exclude: str = "") -> str:
+        """Which pack? Your packs as buttons, plus ＋ a new one."""
+        names = [p["name"] for p in self._sticker_book().packs() if p["name"] != exclude]
+        choice = self._pick_choice(title, [(n, n) for n in names] + [("__new", "＋ New pack…")]) if names else "__new"
+        if choice != "__new":
+            return choice
+        from tkinter import simpledialog
+        return clean_pack_name(simpledialog.askstring("New pack", "Name of the new pack:", initialvalue="My stickers",
+                                                      parent=self) or "")
+
+    def _handle_stickers_action(self, segments: list[str]) -> bool:
+        """p2p://stickers/… — Settings → 🏷 Stickers (and ＋ Add in the sticker panel)."""
+        from tkinter import messagebox, simpledialog
+        book = self._sticker_book()
+        action, arg = segments[0], (segments[1] if len(segments) > 1 else "")
+        found = book.find(arg) if action in ("rename", "move", "left", "right", "first", "delete") else None
+        if action in ("rename", "move", "left", "right", "first", "delete") and found is None:
+            self.log("err", "That sticker isn't there anymore.")
+        elif action == "add":
+            pack = arg if arg in {p["name"] for p in book.packs()} else self._ask_sticker_pack("Add the stickers to which pack?")
+            if pack and filedialog is not None:
+                files = filedialog.askopenfilenames(title=f"Add images as stickers to '{pack}'", parent=self,
+                                                    filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.webp"), ("All files", "*")])
+                if files:
+                    count = self._add_stickers(pack, [Path(f) for f in files])
+                    self.log("ok" if count else "err", f"🏷 {count} sticker(s) added to '{pack}'." if count else
+                             "🏷 Those files aren't pictures ZeroNode can use as stickers.")
+        elif action == "rename":
+            name = simpledialog.askstring("Rename sticker", "A name for this sticker (it helps you find it — search in "
+                                          "the sticker panel). Empty: no name.", initialvalue=found["name"], parent=self)
+            if name is not None:
+                book.rename(arg, name)
+        elif action == "move":
+            pack = self._ask_sticker_pack("Move the sticker to which pack?", exclude=found["pack"])
+            if pack and book.move(arg, pack):
+                self._sticker_recent_follow({arg: StickerBook.sticker_id(clean_pack_name(pack), found["file"])})
+                self.log("ok", f"🏷 Moved to '{pack}'.")
+        elif action in ("left", "right", "first"):
+            book.shift(arg, {"left": -1, "right": 1, "first": -10_000}[action])
+        elif action == "delete":
+            if messagebox.askyesno("Delete sticker", f"Delete the sticker {found['name'] or ''} from '{found['pack']}'? "
+                                   "(Chats where you sent it keep it.)", parent=self):
+                book.delete(arg)
+        elif action == "newpack":
+            name = simpledialog.askstring("New pack", "Name of the new pack:", parent=self)
+            if name is not None and not book.new_pack(name):
+                self.log("err", "That name is empty or already a pack (letters, digits, spaces, - and _).")
+        elif action == "packrename" and arg:
+            name = simpledialog.askstring("Rename pack", "New name for the pack:", initialvalue=arg, parent=self)
+            before = next((p["stickers"] for p in book.packs() if p["name"] == arg), [])
+            new = book.rename_pack(arg, name) if name is not None and clean_pack_name(name) != arg else ""
+            if new:
+                self._sticker_recent_follow({st["id"]: StickerBook.sticker_id(new, st["file"]) for st in before})
+            elif name is not None and clean_pack_name(name) != arg:
+                self.log("err", "That name is empty or already a pack.")
+        elif action in ("packup", "packdown") and arg:
+            book.shift_pack(arg, -1 if action == "packup" else 1)
+        elif action == "packdelete" and arg:
+            count = next((len(p["stickers"]) for p in book.packs() if p["name"] == arg), 0)
+            if messagebox.askyesno("Delete pack", f"Delete the pack '{arg}' and its {count} sticker(s)? (Chats where "
+                                   "you sent them keep them.)", parent=self):
+                book.delete_pack(arg)
+        self._reload_current_page()
+        return True
+
+    def _add_stickers(self, pack: str, sources: list[Path], names: Optional[list[str]] = None) -> int:
+        """Re-encode images as small stickers (metadata dropped) into a pack — PNG, or animated WebP/GIF for a GIF.
+        Each is named after its file (or *names*), so it can be found by searching."""
+        pack = clean_pack_name(pack) or "My stickers"
+        folder = self._sticker_dir() / pack
         folder.mkdir(parents=True, exist_ok=True)
+        book = self._sticker_book()
         added = 0
         for source in sources:
             png = make_thumbnail_png(Path(source), (256, 256))  # re-encoded: metadata and odd formats never kept
             if png is None:
                 continue
-            (folder / f"{hashlib.sha256(png).hexdigest()[:16]}.png").write_bytes(png)
+            anim = make_animated_preview(Path(source), (256, 256)) if Path(source).suffix.lower() in (".gif", ".webp") else None
+            if anim is not None:   # an animated sticker keeps moving
+                ext = {"image/webp": ".webp", "image/gif": ".gif"}[image_mime(anim)]
+                file = f"{hashlib.sha256(anim).hexdigest()[:16]}{ext}"
+                (folder / file).write_bytes(anim)
+            else:
+                file = f"{hashlib.sha256(png).hexdigest()[:16]}.png"
+                (folder / file).write_bytes(png)
+            book.added(pack, file, (names[added] if names and added < len(names) else Path(source).stem))
             added += 1
         return added
 
@@ -24595,8 +26023,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                     if png is None:
                         continue
                     allowed[str(path)] = path
+                    if path.suffix in (".webp", ".gif"):   # our own re-encoded animated sticker: it moves in the picker too
+                        with contextlib.suppress(OSError):
+                            png = path.read_bytes()
                     options.append({"value": str(path), "label": name,
-                                    "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii")})
+                                    "image": f"data:{image_mime(png)};base64," + base64.b64encode(png).decode("ascii")})
             options.append({"value": "__add", "label": "＋ Add images as stickers…"})
             choice = self._web_ask({"kind": "choice", "title": "Stickers", "grid": True, "options": options,
                                     "prompt": "" if packs else "No stickers yet. Add your own images, or click “🏷 save "
@@ -24666,7 +26097,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             except Exception as exc:  # noqa: BLE001
                 self.log("err", f"🎤 {exc}")
                 return
-            self._voice_target = target
+            self._voice_target = (target[0], target[1], self._page_channel(target[1]) if target[0] == "group" else "")
             with contextlib.suppress(tk.TclError):
                 self._voice_button.configure(text="⏹", fg=COLOR_ACCENT_RED)
             self.log("sys", "🎤 Recording … click ⏹ to send.")
@@ -24675,7 +26106,44 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         with contextlib.suppress(tk.TclError):
             self._voice_button.configure(text="🎤", fg=COLOR_TEXT)
         if path is not None and self._voice_target is not None:
-            self._send_chat_file(self._voice_target[0], self._voice_target[1], path, "🎤 Voice message")
+            kind, ident, channel = self._voice_target
+            self._send_chat_file(kind, ident, path, "🎤 Voice message", channel=channel)
+
+    def _handle_voice_action(self, segments: list[str]) -> bool:
+        """p2p://voice/{start,stop,cancel}/<page>: the app's own recorder, for a window whose page can't use the
+        microphone itself (the new interface records in the page when it can)."""
+        action, page = segments[0], unquote("/".join(segments[1:]))
+        recorder = self._voice_recorder
+        if action == "start":
+            if page.startswith("friend:") and self.friends.is_friend(page[len("friend:"):]):
+                target = ("friend", page[len("friend:"):], "")
+            elif group_chat_page(page) is not None and self.groups.get(group_chat_page(page)[0]) is not None:
+                target = ("group", *group_chat_page(page))
+            else:
+                self.log("err", "🎤 Open a chat first.")
+                return True
+            if recorder.path is not None:
+                recorder.stop()
+            folder = ZERONODE_HOME / "voice"
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                recorder.start(folder / f"voice-{datetime.now().strftime('%Y%m%d-%H%M%S')}.wav")
+            except Exception as exc:  # noqa: BLE001
+                self.log("err", f"🎤 {exc}")
+                return True
+            self._voice_target = target
+            self.log("sys", "🎤 Recording …")
+        elif action in ("stop", "cancel") and recorder.path is not None:
+            path = recorder.stop()
+            if action == "cancel" or path is None or self._voice_target is None:
+                if path is not None:
+                    path.unlink(missing_ok=True)
+                self.log("sys", "🎤 Recording thrown away." if action == "cancel" else "🎤 Nothing was recorded.")
+            else:
+                kind, ident, channel = self._voice_target
+                self._send_chat_file(kind, ident, path, "🎤 Voice message", channel=channel)
+            self._voice_target = None
+        return True
 
     def _composer_attach(self, image_only: bool) -> None:
         target = self._composer_target()
@@ -24702,12 +26170,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         def _work(item: SharedContent) -> None:  # on the sharing thread, once the file is ready
             attach = {"content_id": item.content_id, "name": item.name, "size": item.size}
             if is_image_name(item.name) and item.path is not None:
-                png = make_thumbnail_png(Path(item.path))
-                if png is not None:
-                    with contextlib.suppress(OSError):
-                        thumb = self._thumb_dir() / f"{item.content_id}.png"
-                        thumb.write_bytes(png)
-                        os.chmod(thumb, 0o600)
+                self._store_thumbs(item.content_id, Path(item.path))
             self.runtime.post_to_ui(self._composer_attach_done, kind, ident, attach, caption, str(item.path or ""),
                                     item.report, channel)
 
@@ -26460,7 +27923,13 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 self.log("ok", f"{verb} {target[:12]}… from '{group.name}'.")
                 envelope = build_group_governance(self.identity, group, action, target)
                 if envelope is not None:
-                    self.runtime.submit(self._gossip_governance_task(group_id, envelope))
+                    self.runtime.submit(self._removal_task(group_id, envelope))
+                if not group.owner:
+                    self.log("sys", "This group has no owner, so its key can't be changed: they could come back with a "
+                                    "new identity. For a clean cut, make a new group.")
+                elif group.owner != me:
+                    self.log("sys", "The group's key is changed as soon as the owner's ZeroNode hears of this; until "
+                                    "then nobody new is let in (for up to 7 days).")
         elif action == "promote":
             if self.groups.apply_remote_governance(group_id, "promote", target, None, me):
                 self.log("ok", f"Promoted {target[:12]}… to admin.")
@@ -26806,8 +28275,11 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             "usage_today": {cat: (round(v[0], -6), round(v[1], -6))  # (rounded to MB: Home isn't redrawn for every packet)
                             for cat, v in self.usage.snapshot()[0].get(datetime.now().strftime("%Y-%m-%d"), {}).items()},
             "site_hits": self._site_search(self._current_iid[len("search:"):]) if self._current_iid.startswith("search:") else [],
-            "directory_hits": self.directory.search(self._current_iid[len("search:"):]) if self._current_iid.startswith("search:") else [],
-            "directory_cards": self.directory.cards(1000) if self._current_iid == "directory" else [],
+            "directory_hits": self._live_cards(self.directory.search(self._current_iid[len("search:"):]))
+            if self._current_iid.startswith("search:") else [],
+            "directory_cards": self._live_cards(self.directory.cards(1000)) if self._current_iid == "directory" else [],
+            "sticker_packs": self._sticker_book().packs() if self._current_iid == "settings_stickers" else [],
+            "gif_items": self._gif_library().items(hidden=True) if self._current_iid == "settings_gifs" else [],
             "blogs": {s["slug"]: self.blogs.meta(s["blog"]) for s in self.sites.list() if s.get("blog")},
             "bookmarks": self.settings.get("bookmarks"),
             "followed": [{"host": k.split("/")[0], "slug": k.split("/")[1], "name": v.get("name") or k.split("/")[1],
@@ -27155,6 +28627,14 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return self._handle_chat_tool(segments)
         if action == "psite" and segments:
             return self._handle_psite_action(segments)
+        if action == "klipy" and segments:
+            return self._handle_klipy_action(segments)
+        if action == "stickers" and segments:
+            return self._handle_stickers_action(segments)
+        if action == "gifs" and segments:
+            return self._handle_gifs_action(segments)
+        if action == "voice" and segments and segments[0] in ("start", "stop", "cancel"):
+            return self._handle_voice_action(segments)
         if action == "composer" and segments and segments[0] == "stickers":
             self._sticker_picker()
             return True
@@ -27207,8 +28687,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return True
         if action == "sticker" and len(segments) > 1 and segments[0] == "save" and _is_hex(segments[1], 64):
             thumb = ZERONODE_HOME / THUMBS_DIR / f"{segments[1]}.png"
-            if thumb.is_file() and self._add_stickers("Saved", [thumb]):
-                self.log("ok", "🏷 Saved to your stickers (pack 'Saved') — find it under 🏷 in the input bar.")
+            original = self._content_path(segments[1])
+            source = Path(original) if original and Path(original).is_file() and \
+                Path(original).suffix.lower() in IMAGE_SUFFIXES else thumb   # (a GIF stays animated)
+            if source.is_file() and self._add_stickers("Saved", [source], [Path(original).stem if original else ""]):
+                self.log("ok", "🏷 Saved to your stickers (pack 'Saved') — find it under 🏷 in the input bar; rename "
+                               "and sort them in Settings → Stickers.")
             return True
         if action == "follow" and len(segments) >= 2 and _is_hex(segments[0], 64):
             followed = self._toggle_follow(segments[0], segments[1], segments[2] if len(segments) > 2 else "")
@@ -27563,6 +29047,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         """Handle p2p://group/<gid>/… in-app links. Returns ``True`` if handled."""
         if segments and segments[0] == "ticket":  # a limited invite link
             self._join_with_ticket(self.TICKET_PREFIX + (parsed.query if parsed is not None else ""))
+            return True
+        if segments == ["join"]:  # an invite someone sent in a chat (p2p://group/join?name=…&secret=…&salt=…)
+            self._join_invite_link("p2p://group/join?" + (parsed.query if parsed is not None else ""))
             return True
         gid = segments[0]
         sub = segments[1] if len(segments) > 1 else ""
@@ -28470,18 +29957,63 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 return record.path
         return None
 
-    def _open_path(self, path: str) -> None:
-        """Open a file or folder with the platform's default handler."""
+    def _open_path(self, path: str, reveal: bool = False) -> None:
+        """Open a file or folder with the system's default program — or, with *reveal*, show it in its folder (the file
+        selected where the file manager can). Runs off the UI thread and says so when nothing could open it."""
+        if not Path(path).exists():
+            self.log("err", f"{path} isn't there anymore (moved, deleted, or its drive isn't connected).")
+            return
+        what = "Showing it in its folder" if reveal else "Opening"
+        self.log("sys", f"{what}: {Path(path).name or path} …")
+        threading.Thread(target=self._system_open, args=(path, reveal), name="zeronode-open", daemon=True).start()
+
+    def _system_open(self, path: str, reveal: bool) -> None:
+        """(worker thread) Start the system's opener and check that it worked."""
+        problem = ""
         try:
-            if sys.platform.startswith("win"):  # pragma: no cover - platform specific
-                os.startfile(path)  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":  # pragma: no cover - platform specific
-                subprocess.Popen(["open", path])
+            if sys.platform.startswith("win") and not reveal:  # pragma: no cover - Windows
+                problem = _windows_shell_open(path)
             else:
-                subprocess.Popen(["xdg-open", path])
-            self.log("sys", f"Opened {path}.")
-        except Exception as exc:  # pragma: no cover - platform specific
-            self.log("err", f"Could not open {path}: {exc}")
+                manager = default_file_manager(opener_env()) if reveal and sys.platform.startswith("linux") else ""
+                plans = system_open_plan(path, reveal, file_manager=manager)
+                if not plans:
+                    problem = "no program to open files was found (install xdg-utils)"
+                for command in plans:
+                    try:
+                        if sys.platform.startswith("win"):  # explorer /select (its exit code means nothing)
+                            _windows_spawn(command)
+                            problem = ""
+                            break
+                        proc = subprocess.Popen(command, env=opener_env(), stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+                        try:
+                            code = proc.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            code = 0   # still running: the program it started is open
+                        if code == 0:
+                            problem = ""
+                            self._post_log("sys", f"{'Shown' if reveal else 'Opened'} with: {' '.join(command[:2])}"
+                                                  + (f" (default file manager: {manager})" if manager else ""))
+                            break
+                        err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+                        problem = f"{command[0]} said: {err.splitlines()[-1][:160]}" if err else f"{command[0]} failed ({code})"
+                    except OSError as exc:
+                        problem = f"{command[0]}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - reported, never a crash
+            problem = str(exc)
+        if problem:
+            message = (f"Couldn't {'show' if reveal else 'open'} {Path(path).name or path}: {problem}. "
+                       f"It's in {Path(path).parent if Path(path).is_file() else path}.")
+            self._post_log("err", message)
+            self._web_notice("err", message)
+
+    def _web_notice(self, tag: str, message: str) -> None:
+        """A message that comes later, from the background (any thread): the new window shows it as a toast with its
+        next status check (a click only gets the messages of its own moment)."""
+        notices = self.__dict__.setdefault("_notices", [])
+        seq = (notices[-1][0] + 1) if notices else 1
+        notices.append((seq, tag, str(message)))
+        del notices[:-30]
 
     def _apply_downloads_dir(self) -> None:
         """Use the downloads folder chosen in the settings (falls back to the default if it's gone)."""
@@ -28647,9 +30179,26 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         # (group chats aren't here: each group has its own place in the sidebar, with its channels)
         return sorted(out, key=lambda c: -c["ts"])
 
+    def _remember_group_channel(self, iid: str) -> None:
+        """You're in a group's channel: a click on the group (in the sidebar) opens it again next time."""
+        page = group_chat_page(iid)
+        if page is None:
+            return
+        last = dict(self.settings.get("group_last_channel"))
+        if last.get(page[0]) != iid:
+            last[page[0]] = iid
+            self.settings.set("group_last_channel", dict(list(last.items())[-200:]))
+
+    def _group_last_page(self, group_id: str, state: dict[str, Any]) -> str:
+        """The channel you were in last in this group — if it's still there ("" otherwise)."""
+        iid = str(self.settings.get("group_last_channel").get(group_id) or "")
+        page = group_chat_page(iid)
+        return iid if page is not None and page[0] == group_id and (not page[1] or page[1] in state["channels"]) else ""
+
     def _web_page_meta(self, iid: str) -> dict[str, Any]:
         """A page as the browser opens it (UI thread): what opening it does in the window (read markers …), its
         title, whether it has the message bar, and a fingerprint to notice changes."""
+        self._remember_group_channel(iid)
         if iid.startswith("friend:") and ":find:" not in iid:
             friend_id = iid[len("friend:"):].split(":")[0]
             if self.friends.mark_read(friend_id):
@@ -28701,9 +30250,15 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         page = _EMOJI_MARKER_RE.sub(lambda m: f'<span class="emo">{emoji_text(m.group(1))}</span>'
                                     if _EMOJI_KEY_RE.match(m.group(1)) else "", page)
         page = insert_chat_images(page, ctx["thumbs"], ctx.get("qr_keys", ()))
-        page = re.sub(r"<!--zn-player:(video|audio):([0-9a-f]{64})-->", lambda m: (
+        page = re.sub(r"<!--zn-gif:([0-9a-f]{16}|[0-9a-f]{64})-->",
+                      lambda m: f'<img class="sticker" src="/res/gif/{m.group(1)}" alt="" loading="lazy">', page)
+        page = re.sub(r"<!--zn-sticker:([0-9a-f]{16})-->",
+                      lambda m: f'<img class="sticker" src="/res/sticker/{m.group(1)}" alt="" loading="lazy">', page)
+        page = re.sub(r"<!--zn-player:(video|audio|voice):([0-9a-f]{64})-->", lambda m: (
             f'<video class="player" controls preload="metadata" src="/api/media/{m.group(2)}"></video>'
             if m.group(1) == "video" else
+            f'<audio class="voice" controls preload="none" src="/api/media/{m.group(2)}"></audio>'
+            if m.group(1) == "voice" else
             f'<audio class="player" controls preload="metadata" src="/api/media/{m.group(2)}"></audio>'), page)
         # The new look: the pages' own modern style (same classes), the chosen theme and detail level.
         page = re.sub(r"<style>.*?</style>", '<link rel="stylesheet" href="/page.css">', page, count=1, flags=re.S)
@@ -28842,7 +30397,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             ("_scroll_page_bottom", lambda *_a: None), ("_show_welcome", lambda *_a: None),
             ("wait_window", wait_window), ("log", log), ("_web_take", take)]
         if not local:  # (in the app's own window, "open" and "show in folder" really open things on this computer)
-            overrides.append(("_open_path", lambda path: out["logs"].append(("sys", f"On the computer running ZeroNode: {path}"))))
+            overrides.append(("_open_path", lambda path, reveal=False: out["logs"].append(
+                ("sys", f"On the computer running ZeroNode: {path}"))))
         for name, value in overrides:
             patch(self, name, value)
         for module, funcs in ((sd, {"askstring": ask_text, "askinteger": ask_int}),
@@ -28880,6 +30436,9 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                     local: bool = False) -> dict[str, Any]:
         """A click (or the address bar) from the browser, run exactly like in the window (UI thread)."""
         result: dict[str, Any] = {}
+        if url and not local and re.match(r"^p2p://identity/(new|switch|delete)", url):
+            return {"error": "Make, switch and delete profiles on the computer running ZeroNode — the web interface "
+                             "belongs to one profile."}
         if url and not local:
             m = re.match(r"^p2p://(open|reveal|play)/([0-9a-f]{64})", url)
             if m:  # a file on the computer running ZeroNode → into the browser's downloads
@@ -29020,7 +30579,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
             return
         target = Path(path)
         if reveal:
-            self._open_path(str(target.parent))
+            self._open_path(str(target), reveal=True)
             return
         if not self._downloaded_path(target):
             self._open_path(str(target))  # your own shared file: nothing new can leak
@@ -29031,14 +30590,14 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 f"Not opening '{target.name}': it is a program/script from another peer. Showing it in its folder "
                 "instead — only run it if you fully trust it.",
             )
-            self._open_path(str(target.parent))
+            self._open_path(str(target), reveal=True)
             return
         preview = safe_preview_kind(target)
         choice = self._ask_open_download(target.name, preview is not None)
         if choice == "preview" and preview is not None:
             self._safe_preview(target, preview)
         elif choice == "folder":
-            self._open_path(str(target.parent))
+            self._open_path(str(target), reveal=True)
         elif choice == "external":
             self.log("err", f"Opening {target.name} in an external program — it runs outside Tor.")
             self._open_path(str(target))
@@ -29258,6 +30817,8 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
                 self._resend_unconfirmed()
                 self._site_maintenance()
                 self._purge_group_messages()
+                for group_id in self.groups.rekey_pending():
+                    self.discovery.rekey_if_due(group_id)
 
     def _peer_liveness_sweep(self) -> None:
         """asyncio thread: ping live peers (encrypted), forget silent ones and their keys."""
@@ -29999,7 +31560,7 @@ class HeadlessNode(ZeroNodeApp):  # type: ignore[misc]
             self.settings.set("group_listing", listings)
             return self._publish_cards()
         if cmd == "directory_search":
-            return self.directory.search(str(a["query"]))
+            return self._live_cards(self.directory.search(str(a["query"])))
         if cmd == "group_ask":
             return self.runtime.submit(self._send_join_request(str(a["owner"]), str(a["group_id"]), str(a.get("note", "")))).result(timeout=90)
         if cmd == "group_requests":
@@ -30500,7 +32061,7 @@ context = WebKit2.WebContext.new_ephemeral()          # nothing kept on disk (no
 view = WebKit2.WebView(web_context=context, user_content_manager=manager)
 settings = view.get_settings()
 for name, value in (("enable-developer-extras", False), ("enable-plugins", False), ("enable-java", False),
-                    ("javascript-can-open-windows-automatically", False), ("enable-media-stream", False),
+                    ("javascript-can-open-windows-automatically", False), ("enable-media-stream", True),
                     ("enable-webgl", False), ("enable-webaudio", True)):
     try:
         settings.set_property(name, value)
@@ -30561,6 +32122,21 @@ def on_policy(_view, decision, kind):
 view.connect("decide-policy", on_policy)
 
 
+def on_permission(_view, request):
+    # 🎤 voice messages: the microphone for ZeroNode's own page (you clicked record) — never the camera, the
+    # location, notifications or anything else
+    ours = (view.get_uri() or "").startswith(origin)
+    if ours and isinstance(request, WebKit2.UserMediaPermissionRequest) and \
+            request.get_property("is-for-audio-device") and not request.get_property("is-for-video-device"):
+        request.allow()
+    else:
+        request.deny()
+    return True
+
+
+view.connect("permission-request", on_permission)
+
+
 def on_delete(*_args):
     if background and not state["quit"]:
         win.iconify()            # keeps running: messages, transfers and websites keep working
@@ -30602,6 +32178,104 @@ def system_child_env() -> dict[str, str]:
     if os.environ.get("LD_LIBRARY_PATH_ORIG"):
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
     return env
+
+
+def opener_env() -> dict[str, str]:
+    """The environment for the system's file opener and the programs it starts (a file manager, an image viewer…):
+    in an app build without any of our bundled library and plugin paths — with them, those programs crash at start
+    and nothing opens. Running from source: your environment as it is."""
+    if not FROZEN:
+        return dict(os.environ)
+    env = system_child_env()
+    for key in ("GI_TYPELIB_PATH", "GSETTINGS_SCHEMA_DIR", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH",
+                "GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SCANNER", "FONTCONFIG_FILE", "FONTCONFIG_PATH",
+                "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "PYTHONPATH"):
+        env.pop(key, None)
+    if os.environ.get("XDG_DATA_DIRS_ORIG"):
+        env["XDG_DATA_DIRS"] = os.environ["XDG_DATA_DIRS_ORIG"]
+    return env
+
+
+def _windows_spawn(command: list[str]) -> None:  # pragma: no cover - Windows
+    """Start a Windows program as if from Explorer: without the app build's DLL folder or library paths."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        kernel32.SetDllDirectoryW(None)   # (a child would otherwise load our bundled DLLs first)
+    try:   # one command line as written: Python's own quoting would wrap "/select,…" whole, which explorer ignores
+        subprocess.Popen(" ".join(command), env=opener_env(), close_fds=True,
+                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    finally:
+        if meipass:
+            kernel32.SetDllDirectoryW(meipass)
+
+
+def _windows_shell_open(path: str) -> str:  # pragma: no cover - Windows
+    """Open a file or folder with its default program (ShellExecute). The shell needs COM on the calling thread — the
+    new window's clicks run on a worker thread without it, where opening quietly did nothing. "" when it worked."""
+    import ctypes
+    ole32, kernel32 = ctypes.windll.ole32, ctypes.windll.kernel32  # type: ignore[attr-defined]
+    ole32.CoInitializeEx(None, 0x2 | 0x4)   # apartment-threaded, no OLE1 DDE
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        kernel32.SetDllDirectoryW(None)
+    try:
+        os.startfile(path)  # type: ignore[attr-defined]
+        return ""
+    except OSError as exc:
+        return "Windows has no program for this kind of file" if getattr(exc, "winerror", 0) == 1155 else str(exc)
+    finally:
+        if meipass:
+            kernel32.SetDllDirectoryW(meipass)
+        ole32.CoUninitialize()
+
+
+# Linux file managers that can show a file selected when started with it — started directly they come to the front
+# (asked over D-Bus instead, many open behind the window on Wayland: it looked like nothing happened).
+FILE_MANAGER_SELECT = {
+    "org.kde.dolphin": ["dolphin", "--select"], "dolphin": ["dolphin", "--select"],
+    "org.gnome.nautilus": ["nautilus", "--select"], "nautilus": ["nautilus", "--select"],
+    "nautilus-folder-handler": ["nautilus", "--select"], "nemo": ["nemo"], "caja": ["caja", "--select"],
+    "caja-folder-handler": ["caja", "--select"],
+}
+
+
+def default_file_manager(env: Optional[dict[str, str]] = None) -> str:
+    """The desktop's default program for folders ("org.kde.dolphin", "org.gnome.Nautilus" …; "" when unknown)."""
+    if not shutil.which("xdg-mime"):
+        return ""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(["xdg-mime", "query", "default", "inode/directory"], env=env, capture_output=True,
+                             timeout=5, check=False).stdout.decode("utf-8", "replace").strip()
+        return out[:-len(".desktop")] if out.endswith(".desktop") else out
+    return ""
+
+
+def system_open_plan(path: str, reveal: bool = False, platform: Optional[str] = None,
+                     which: Callable[[str], Any] = shutil.which, file_manager: str = "") -> list[list[str]]:
+    """The commands that open *path* (a file or folder) — or, with *reveal*, show it selected in its folder — tried
+    in order until one works. (Windows opens files through the shell instead: see _system_open.)"""
+    platform = sys.platform if platform is None else platform
+    target = Path(path)
+    if platform.startswith("win"):   # (one command line: explorer wants /select,"C:\a b\c.png" — quoted path only)
+        return [["explorer", f'/select,"{PureWindowsPath(path)}"']] if reveal else []
+    if platform == "darwin":
+        return [["open", "-R", str(target)]] if reveal else [["open", str(target)]]
+    plans: list[list[str]] = []
+    select = FILE_MANAGER_SELECT.get(file_manager.lower())
+    if reveal and select and which(select[0]) and target.is_file():   # your file manager, the file selected, in front
+        plans.append(select + [str(target)])
+    if reveal and which("gdbus"):   # the file manager shows the file selected (Files, Dolphin, Nemo, Caja, Thunar…)
+        uri = "file://" + quote(str(target.absolute()), safe="/")
+        plans.append(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path",
+                      "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems",
+                      f"['{uri}']", ""])
+    opened = str(target.parent if reveal else target)
+    for tool in (["xdg-open"], ["gio", "open"], ["kde-open5"], ["kde-open"], ["exo-open"]):
+        if which(tool[0]):
+            plans.append(tool + [opened])
+    return plans
 
 
 _GTK_PROBE = ("import gi\ngi.require_version('Gtk', '3.0')\ntry:\n    gi.require_version('WebKit2', '4.1')\n"
@@ -30866,6 +32540,8 @@ def run_desktop(args: argparse.Namespace, engine: str) -> int:
     finally:
         node.shutdown()
     print(f"{APP_NAME} stopped.", flush=True)
+    if node._restart_home is not None:
+        restart_with_home(node._restart_home)  # profile switch: ZeroNode opens again with the other profile
     return 0
 
 
@@ -31427,6 +33103,7 @@ def run_live_test(args: argparse.Namespace) -> int:
         step("invite switched off → the members know", bool(wait(lambda: gstate(B).get("invite") is False, 15)))
         A.call("group_gov", group_id=gid, action="invite", target="on")
         wait(lambda: gstate(B).get("invite") is True, 15)
+        epoch_c = gstate(C).get("epoch", 0)
         A.call("group_gov", group_id=gid, action="ban", target=C.node_id)
         step("ban: B learns C is banned, and C learns it was removed",
              bool(wait(lambda: C.node_id in gstate(B).get("banned", []) and C.node_id in gstate(C).get("banned", []), 15)))
@@ -31435,10 +33112,13 @@ def run_live_test(args: argparse.Namespace) -> int:
         time.sleep(2 * slow)
         step("ban: a banned member gets no new group messages (B still does)",
              bool(got_b) and not any(p["text"] == "said after C was banned" for p in C.call("group_posts", group_id=gid)))
+        step("ban: the group's key is changed by itself — B gets the new one, banned C does not",
+             bool(wait(lambda: gstate(B).get("epoch", 0) > epoch_c, 15)) and gstate(C).get("epoch") == epoch_c,
+             f"B epoch {gstate(B).get('epoch')} · C epoch {gstate(C).get('epoch')}")
         epoch0 = gstate(B).get("epoch", 0)
         A.call("group_gov", group_id=gid, action="rotate")
         step("key rotation: B gets the new key; banned C does not",
-             bool(wait(lambda: gstate(B).get("epoch", 0) > epoch0, 15)) and gstate(C).get("epoch") == epoch0,
+             bool(wait(lambda: gstate(B).get("epoch", 0) > epoch0, 15)) and gstate(C).get("epoch") == epoch_c,
              f"B epoch {gstate(B).get('epoch')} · C epoch {gstate(C).get('epoch')}")
         B.call("group_join", uri=uri)  # clicking the old invite again
         step("re-joining with an old link changes nothing (key, rule, bans stay)",
@@ -31748,7 +33428,7 @@ def run_live_test(args: argparse.Namespace) -> int:
             step("personal cloud: a deletion on A moves the laptop's copy to the sync bin",
                  bool(wait(lambda: not (l_folder / "from-laptop.txt").exists(), 60)))
         L.call("device_unlink", node_id=A.node_id)
-        A.call("device_unlink", node_id=L.node_id)
+        # (only on L: A has to tell its friends too, or they'd go on taking L for A)
         unlinked = wait(lambda: L.node_id not in A.call("devices") and A.node_id not in L.call("devices"), 20)
         L.call("chat", kind="friend", id=B.node_id, text="after unlinking")
         time.sleep(3 * slow)
@@ -34920,6 +36600,46 @@ def run_selftest(args: argparse.Namespace) -> int:
                 "meme thumbnails: re-encoded small PNG; decompression bombs and non-images are refused",
                 thumb_ok and make_thumbnail_png(bomb) is None and make_thumbnail_png(priv_src) is None,
             )
+            # GIFs play: an animated preview (re-encoded, small, every frame's timing kept); a still GIF stays a PNG
+            moving = social_root / "dance.gif"
+            colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+            frames_in = [_PILImage.new("RGB", (800, 600), c) for c in colors]
+            frames_in[0].save(moving, save_all=True, append_images=frames_in[1:], duration=[100, 200, 300, 400], loop=0,
+                              comment=b"secret camera note")
+            still = social_root / "still.gif"
+            _PILImage.new("RGB", (50, 50), (1, 2, 3)).save(still)
+            anim = make_animated_preview(moving) or b""
+            with _PILImage.open(io.BytesIO(anim)) as played:
+                anim_ok = (getattr(played, "is_animated", False) and played.n_frames == 4
+                           and played.size[0] <= THUMB_MAX_SIZE[0] and played.size[1] <= THUMB_MAX_SIZE[1])
+            thumbs_home = social_root / "thumbs-home"
+            store_node = type("ThumbNode", (), {"_thumb_dir": lambda _s: thumbs_home})()
+            thumbs_home.mkdir()
+            ZeroNodeApp._store_thumbs(store_node, "c" * 64, moving)
+            ZeroNodeApp._store_thumbs(store_node, "d" * 64, still)
+            # 🖼 the zoomable viewer: big but capped, phone photos upright, GIFs still moving, nothing kept
+            photo = social_root / "phone.jpg"
+            exif = _PILImage.Exif()
+            exif[0x0112] = 6                                        # "rotate 90°" as phones write it
+            exif[0x010F] = "SecretPhone"
+            _PILImage.new("RGB", (4000, 2000), (9, 9, 9)).save(photo, exif=exif.tobytes())
+            view = make_view_image(photo) or b""
+            with _PILImage.open(io.BytesIO(view)) as shown:
+                view_ok = shown.size[1] == VIEW_MAX_SIZE[1] and shown.size[0] == VIEW_MAX_SIZE[1] // 2   # upright, capped
+            moving_view = make_view_image(moving) or b""
+            with _PILImage.open(io.BytesIO(moving_view)) as played_big:
+                view_ok = view_ok and getattr(played_big, "is_animated", False) and played_big.n_frames == 4
+            view_ok = (view_ok and b"SecretPhone" not in view and make_view_image(bomb) is None
+                       and make_view_image(priv_src) is None)
+            check("picture viewer: a big version (capped, phone photos upright, GIFs still animated, no metadata); "
+                  "decompression bombs and non-pictures refused", view_ok, f"{len(view)} bytes")
+            check("GIFs play in chats: an animated preview (re-encoded — no metadata, small, frames and timing kept) "
+                  "next to the still picture; a still GIF is marked checked",
+                  anim_ok and b"secret camera note" not in anim and image_mime(anim) in ("image/webp", "image/gif")
+                  and make_animated_preview(still) is None and make_animated_preview(priv_src) is None
+                  and (thumbs_home / ("c" * 64 + ".anim")).is_file() and (thumbs_home / ("c" * 64 + ".png")).is_file()
+                  and (thumbs_home / ("d" * 64 + ".still")).exists() and not (thumbs_home / ("d" * 64 + ".anim")).exists()
+                  and image_mime(b"\x89PNG....") == "image/png", f"{len(anim)} bytes")
         except ImportError:
             check("meme thumbnails: re-encoded small PNG; decompression bombs and non-images are refused", True,
                   "Pillow not installed (skipped)")
@@ -35776,6 +37496,46 @@ def run_selftest(args: argparse.Namespace) -> int:
           and address_to_page(page_address("media:friend:" + "a" * 64)) == "media:friend:" + "a" * 64
           and address_to_page("zn://media/friend/zz") is None)
 
+    # --- Chat export as an archive: index.html + files/ (pictures shown, voice playable), channels as sections ---
+    arch_root = Path(tempfile.mkdtemp(prefix="zn-export-"))
+    try:
+        (arch_root / "pic.png").write_bytes(render_icon_png(16))
+        (arch_root / "voice.wav").write_bytes(b"RIFF....WAVEfmt ")
+        (arch_root / "other.pdf").write_bytes(b"%PDF-1.4")
+        where = {"1" * 64: arch_root / "pic.png", "2" * 64: arch_root / "voice.wav", "3" * 64: arch_root / "other.pdf"}
+        msgs = [
+            {"author_label": "You", "ts": 1.0, "text": "look", "channel": "",
+             "attach": {"content_id": "1" * 64, "name": "../../holiday.png", "size": 70, "image": True}},
+            {"author_label": "Mia", "ts": 2.0, "text": "", "channel": "c1",
+             "attach": {"content_id": "2" * 64, "name": "voice-20260101-120000.wav", "size": 16}},
+            {"author_label": "Mia", "ts": 3.0, "text": "same name", "channel": "c1",
+             "attach": {"content_id": "3" * 64, "name": "holiday.png", "size": 8}},
+            {"author_label": "Bo", "ts": 4.0, "text": "not here", "channel": "",
+             "attach": {"content_id": "4" * 64, "name": "big.iso", "size": 9}},
+            {"author_label": "Bo", "ts": 5.0, "text": "", "channel": "", "deleted": True,
+             "attach": {"content_id": "3" * 64, "name": "x", "size": 1}},
+            {"author_label": "Bo", "ts": 6.0, "text": "vote", "channel": "", "poll": {"q": "Pizza?", "options": ["yes", "no"],
+                                                                                     "counts": [2, 1]}}]
+        stats = write_chat_archive(arch_root / "out.zip", "Hiking <club>", msgs,
+                                   lambda cid: str(where[cid]) if cid in where else None, {"": "general", "c1": "trips"})
+        with zipfile.ZipFile(arch_root / "out.zip") as packed:
+            names = sorted(packed.namelist())
+            page = packed.read("index.html").decode("utf-8")
+            pic_ok = packed.read("files/holiday.png") == (arch_root / "pic.png").read_bytes()
+        archive_ok = (names == ["files/holiday (2).png", "files/holiday.png", "files/voice-20260101-120000.wav", "index.html"]
+                      and stats == {"messages": 6, "files": 3, "missing": 1,
+                                     "bytes": sum(f.stat().st_size for f in where.values())} and pic_ok
+                      and '<img class="pic" src="files/holiday.png"' in page and '<audio controls preload="none" '
+                      'src="files/voice-20260101-120000.wav"' in page and 'href="files/holiday%20%282%29.png"' in page
+                      and "not on this computer" in page and "# general" in page and "# trips" in page
+                      and page.index("# general") < page.index("# trips") and "Pizza?" in page and "yes — 2" in page
+                      and "Hiking &lt;club&gt;" in page and "<script" not in page and not (arch_root / "out.zip.part").exists())
+    finally:
+        shutil.rmtree(arch_root, ignore_errors=True)
+    check("chat export archive: a .zip with a readable page and every file (pictures shown, voice playable, names made "
+          "safe and unique, missing files said), a group's channels as sections, polls kept",
+          archive_ok, f"{names} {stats}")
+
     # --- Group notes + task board: who may do what ---
     def _bp(author: str, ts: float, summary: str, **kw: Any) -> Any:
         return types.SimpleNamespace(author=author, ts=ts, post_id=f"{ts:020.3f}", text=encode_board_body(summary, **kw))
@@ -36206,7 +37966,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             and "p2p://folder/accept/" in rendered["chat"] and "Replying to" in rendered["chat"]
             and "1 message(s)" in rendered["find"] and "<!--zn-qr:verify-->" in rendered["verify"]
             and safety_code("4" * 64, bud) in rendered["verify"] and "Stealth mode" in rendered["privacy"]
-            and "Download limit" in rendered["net"] and "Text size" in rendered["look"] and "New identity" in rendered["ids"]
+            and "Download limit" in rendered["net"] and "Text size" in rendered["look"] and "New profile" in rendered["ids"]
             and "★ Bookmarks" in rendered["sites"] and "Zebras" in rendered["search"]
             and "💬 Messages" in rendered["msgsearch"] and "🔎 search bar" in _directory_body(page_ctx)
             and "Your friends" in _doctor_body(dict(page_ctx, tor_available=True, onion_address="x", saved_peers=[]))
@@ -36267,12 +38027,26 @@ def run_selftest(args: argparse.Namespace) -> int:
                                {"author_id": "b", "ts": 2.0, "text": "yo"}], pg_ctx, "", "")
         check("Layout & look: ready-made looks, accent colours, font, bubbles, spacing, sidebar order (new interface only)",
               "Start from a look" in look_page and all(f"p2p://look/preset/{k}" in look_page for k, *_ in LOOK_PRESETS)
-              and 'class="swatch on"' in look_page and "p2p://set/message_style/bubbles" in look_page
+              and 'class="swatch on"' in look_page and "p2p://set/message_style/lines" in look_page   # (bubbles: the default)
               and "p2p://look/up/chats" in look_page and "Start from a look" not in classic_page
               and order[:2] == ["groups_root", "chats"] and sorted(order) == sorted(NAV_ARRANGEABLE)
               and 'class="msg mine first"' in bubbles and 'class="msg first"' in bubbles
               and all(set(v) == set(LOOK_KEYS) for *_, v in LOOK_PRESETS),
               str(len(look_page)))
+        # chat bubbles became the default: an older profile still on "lines" switches once — unless it picked a
+        # ready-made "lines" look on purpose; a new profile already has bubbles; it never runs twice
+        old_profile, picked, fresh_profile = (AppSettings(page_root / n) for n in ("old", "picked", "fresh"))
+        old_profile.set("message_style", "lines")
+        old_profile.set("look_version", 1)
+        for key, value in next(v for k, *_, v in LOOK_PRESETS if k == "power").items():
+            picked.set(key, value)
+        upgraded = (upgrade_look_defaults(old_profile), upgrade_look_defaults(picked), upgrade_look_defaults(fresh_profile))
+        old_profile.set("message_style", "lines")                 # chosen again afterwards: stays
+        check("chat bubbles are the default: older profiles switch once (not a ready-made 'lines' look picked on purpose)",
+              upgraded == (True, False, False) and AppSettings(page_root / "old").get("message_style") == "lines"
+              and not upgrade_look_defaults(old_profile) and picked.get("message_style") == "lines"
+              and fresh_profile.get("message_style") == "bubbles" and DEFAULT_SETTINGS["message_style"] == "bubbles",
+              str(upgraded))
     finally:
         shutil.rmtree(page_root, ignore_errors=True)
 
@@ -36482,8 +38256,367 @@ def run_selftest(args: argparse.Namespace) -> int:
               and hits == ["Hiking Diaries"] and directory.search("hiking chess") == [] and replaced
               and directory.search("chess") == [] and "hiking" in site_card["words"] and "the" not in site_card["words"]
               and [c["title"] for c in SearchDirectory(dir_root).search("glacier")] == ["Hiking Diaries"])
+
+        # deleting a searchable site (or leaving a listed group) takes it out of search, ours and our peers'
+        CardNode = type("CardNode", (), {n: ZeroNodeApp.__dict__[n] for n in (
+            "_card_sources", "_publish_cards", "_live_cards", "_my_contact_extra")})
+        me = CardNode()
+        me.identity = generate_identity()
+        me.node_id = me.identity.node_id
+        me.sites, me.site_seeds = SiteManager(dir_root / "me"), SiteSeeds(dir_root / "me")
+        me.settings, me.directory = AppSettings(dir_root / "me"), SearchDirectory(dir_root / "me")
+        me.groups = type("G", (), {"get": lambda _s, _gid: None})()
+        me._card_lock, me._own_cards, shared_out = threading.Lock(), {}, []
+        me._share_cards = lambda cards, **_k: shared_out.extend(cards)
+        me.tor = type("T", (), {"onion_address": ""})()
+        www_src = dir_root / "src"
+        www_src.mkdir()
+        (www_src / "index.html").write_text("<h1>Glacier walks</h1><p>Glacier walks every weekend</p>", encoding="utf-8")
+        mine = me.sites.create("Glacier walks", www_src)
+        me.sites.update_meta(mine["slug"], searchable=True)
+        me.settings.set("group_listing", {"ef" * 32: {"listed": True}})
+        me.settings.set("card_versions", {"group:" + "ef" * 32: 3})   # a group we listed, then left
+        me._publish_cards()
+        found_before = [c["title"] for c in me._live_cards(me.directory.search("glacier"))]
+        me.sites.remove(mine["slug"])                              # (what deleting a site does)
+        me._publish_cards()
+        gone = me.directory.card("site", me.node_id, mine["slug"]) or {}
+        group_gone = me.directory.card("group", me.node_id, "ef" * 32) or {}
+        check("search cards: a deleted site and a group we left go out as 'no longer listed' and leave search at once",
+              found_before == ["Glacier walks"] and me.directory.search("glacier") == [] and gone.get("unlisted") is True
+              and group_gone.get("unlisted") is True and group_gone.get("version") == 4
+              and any(c["id"] == mine["slug"] and c["unlisted"] for c in shared_out),
+              f"{found_before} {gone.get('unlisted')} {group_gone}")
     finally:
         shutil.rmtree(dir_root, ignore_errors=True)
+
+    # --- 🎞 KLIPY GIF search: through Tor only, ads and foreign addresses dropped, only offered GIFs can be sent ---
+    gif_bytes = b"GIF89a" + b"\x00" * 40
+    asked: list[tuple[str, str]] = []
+    klipy_answer = {"result": True, "data": {"has_next": True, "data": [
+        {"type": "gif", "slug": "happy-cat-1", "title": "Happy <cat>", "file": {
+            "xs": {"webp": {"url": "https://static.klipy.com/xs/cat.webp", "size": 900}},
+            "md": {"gif": {"url": "https://static.klipy.com/md/cat.gif", "size": 9000}}}},
+        {"type": "ad", "slug": "buy-now", "file": {"xs": {"gif": {"url": "https://static.klipy.com/ad.gif"}},
+                                                   "md": {"gif": {"url": "https://static.klipy.com/ad.gif"}}}},
+        {"type": "gif", "slug": "elsewhere", "file": {"xs": {"gif": {"url": "https://evil.example/x.gif"}},
+                                                      "md": {"gif": {"url": "https://evil.example/x.gif"}}}},
+        {"type": "gif", "slug": "../../etc", "file": {"xs": {"gif": {"url": "https://static.klipy.com/a.gif"}},
+                                                      "md": {"gif": {"url": "https://static.klipy.com/a.gif"}}}}]}}
+
+    async def fake_https(_tor: Any, url: str, **kw: Any) -> tuple[int, bytes]:
+        asked.append((url, kw.get("isolation_key", "")))
+        if "/gifs/" in url:
+            return (429, b"") if "q=slow" in url else (403, b"") if "/badkey" in url else \
+                (200, json.dumps(klipy_answer).encode())
+        return 200, (b"RIFF\x00\x00\x00\x00WEBPVP8 " if url.endswith(".webp") else gif_bytes)
+
+    klipy_root = Path(tempfile.mkdtemp(prefix="zn-klipy-"))
+    real_https, real_home = globals()["tor_https_get"], globals()["ZERONODE_HOME"]
+    try:
+        globals()["tor_https_get"], globals()["ZERONODE_HOME"] = fake_https, klipy_root
+        GifNode = type("GifNode", (), {n: ZeroNodeApp.__dict__[n] for n in (
+            "_klipy_customer", "_klipy_get", "_klipy_search", "_klipy_fetch")})
+        gn = GifNode()
+        gn.tor, gn.settings = None, AppSettings(klipy_root)
+        no_key = asyncio.run(gn._klipy_search("cat"))
+        gn.settings.set("klipy_key", "testKEY_12345678")
+        found = asyncio.run(gn._klipy_search("happy cat"))
+        trending = asyncio.run(gn._klipy_search(""))
+        limited = asyncio.run(gn._klipy_search("slow"))
+        gn.settings.set("klipy_key", "badkey_12345678")
+        refused = asyncio.run(gn._klipy_search("cat"))
+        sent = asyncio.run(gn._klipy_fetch("happy-cat-1"))
+        try:
+            asyncio.run(gn._klipy_fetch("buy-now"))
+            other_refused = False
+        except RuntimeError:
+            other_refused = True
+        customer = gn.settings.get("klipy_customer")
+        # the GIFs from your chats come first — no key, nothing leaves the computer; only real local GIFs are sent
+        lib_home = klipy_root / "lib"
+        lib_home.mkdir()
+        (lib_home / ("e" * 64 + ".anim")).write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+        (lib_home / ("f" * 64 + ".png")).write_bytes(b"\x89PNG\r\n\x1a\n")
+        (klipy_root / "Dancing-Cat.gif").write_bytes(gif_bytes)
+        LibNode = type("LibNode", (), {"_local_gifs": ZeroNodeApp.__dict__["_local_gifs"],
+                                       "_local_gif_path": ZeroNodeApp.__dict__["_local_gif_path"],
+                                       "_gif_library": ZeroNodeApp.__dict__["_gif_library"],
+                                       "_thumb_dir": lambda _s: lib_home,
+                                       "_content_path": lambda _s, c: str(klipy_root / "Dancing-Cat.gif")
+                                       if c in ("e" * 64, "f" * 64) else None})
+        lib = LibNode()
+        lib_ok = ([g["title"] for g in lib._local_gifs("")] == ["Dancing Cat"] and lib._local_gifs("cat")
+                  and lib._local_gifs("dog") == [] and lib._local_gifs("")[0]["img"] == "/res/gif/" + "e" * 64
+                  and lib._local_gif_path("e" * 64) == klipy_root / "Dancing-Cat.gif"
+                  and lib._local_gif_path("f" * 64) is None and lib._local_gif_path("../x") is None
+                  and klipy_key(AppSettings(klipy_root / "fresh")) == "")
+        klipy_ok = (lib_ok and no_key == {"nokey": True} and [i["slug"] for i in found["items"]] == ["happy-cat-1"]
+                    and found["items"][0]["img"].startswith("data:image/webp;base64,") and found["has_next"]
+                    and found["items"][0]["title"] == "Happy <cat>" and "testKEY" not in json.dumps(found)
+                    and "/gifs/trending?" in asked[2][0] and "q=happy+cat" in asked[0][0]
+                    and "429" not in limited.get("error", "x") and "100 searches" in limited.get("error", "")
+                    and "didn't accept the key" in refused.get("error", "")
+                    and sent.read_bytes() == gif_bytes and sent.parent == klipy_root / "klipy" and sent.suffix == ".gif"
+                    and other_refused and all(iso == KLIPY_ISOLATION for _u, iso in asked)
+                    and all(klipy_url_ok(u) for u, _i in asked) and re.fullmatch(r"[0-9a-f-]{36}", customer or "")
+                    and f"customer_id={customer}" in asked[0][0] and gn.settings.get("klipy_customer") == customer)
+    finally:
+        globals()["tor_https_get"], globals()["ZERONODE_HOME"] = real_https, real_home
+        shutil.rmtree(klipy_root, ignore_errors=True)
+    check("GIF button: the GIFs from your chats first (searchable, nothing sent anywhere); optional KLIPY: off without "
+          "the user's own key, through Tor on its own circuit, ads and non-KLIPY addresses dropped, "
+          "previews handed over as data, only a GIF a search offered can be sent, clear messages for limits and bad keys",
+          klipy_ok and sniff_image_mime(b"\xff\xd8\xff\xe0") == "image/jpeg" and sniff_image_mime(b"<svg") == ""
+          and not klipy_url_ok("http://static.klipy.com/x.gif") and not klipy_url_ok("https://klipy.com.evil.example/x"),
+          json.dumps([u for u, _i in asked])[:600])
+
+    # --- A click on a group opens the channel you were in last (if it's still there) ---
+    lc_root = Path(tempfile.mkdtemp(prefix="zn-lastchan-"))
+    try:
+        LastNode = type("LastNode", (), {n: ZeroNodeApp.__dict__[n] for n in ("_remember_group_channel", "_group_last_page")})
+        ln = LastNode()
+        ln.settings = AppSettings(lc_root)
+        g1, chan = "1" * 64, "2" * 64
+        fresh = ln._group_last_page(g1, {"channels": {chan: {}}})
+        ln._remember_group_channel(f"group:{g1}:chat:{chan}")
+        ln._remember_group_channel(f"group:{g1}:notes")              # not a channel: doesn't count
+        remembered = ln._group_last_page(g1, {"channels": {chan: {}}})
+        removed = ln._group_last_page(g1, {"channels": {}})           # the channel was removed since
+        ln._remember_group_channel(f"group:{g1}:chat")
+        general = ln._group_last_page(g1, {"channels": {}})
+        last_ok = (fresh == "" and remembered == f"group:{g1}:chat:{chan}" and removed == "" and general == f"group:{g1}:chat"
+                   and AppSettings(lc_root).get("group_last_channel") == {g1: f"group:{g1}:chat"})
+    finally:
+        shutil.rmtree(lc_root, ignore_errors=True)
+    check("groups: a click on a group opens the channel you were in last (kept across restarts; a removed channel "
+          "falls back to the group's page)", last_ok, f"{remembered} {removed} {general}")
+
+    # --- Open / show in folder: the system's opener, started cleanly and checked ---
+    plan_linux = system_open_plan("/home/u/My Files/a b.png", True, "linux", lambda t: "/usr/bin/" + t)
+    plan_plain = system_open_plan("/home/u/a.pdf", False, "linux", lambda t: "/usr/bin/" + t if t == "xdg-open" else None)
+    open_ok = (plan_linux[0][:3] == ["gdbus", "call", "--session"]
+               and "['file:///home/u/My%20Files/a%20b.png']" in plan_linux[0]
+               and plan_linux[1] == ["xdg-open", "/home/u/My Files"] and plan_plain == [["xdg-open", "/home/u/a.pdf"]]
+               and system_open_plan(r"C:\Users\u\My Files\a b.png", True, "win32")
+               == [["explorer", r'/select,"C:\Users\u\My Files\a b.png"']]
+               and system_open_plan("/Users/u/a.png", True, "darwin") == [["open", "-R", "/Users/u/a.png"]]
+               and system_open_plan("/x", False, "linux", lambda t: None) == [])
+    fm_file = Path(tempfile.mkdtemp(prefix="zn-fm-")) / "song.mp3"
+    fm_file.write_bytes(b"x")
+    every = lambda t: "/usr/bin/" + t  # noqa: E731
+    open_ok = (open_ok
+               and system_open_plan(str(fm_file), True, "linux", every, "org.kde.dolphin")[0] == ["dolphin", "--select", str(fm_file)]
+               and system_open_plan(str(fm_file), True, "linux", every, "org.gnome.Nautilus")[0] == ["nautilus", "--select", str(fm_file)]
+               and system_open_plan(str(fm_file), True, "linux", every, "pcmanfm")[0][0] == "gdbus"      # unknown: D-Bus
+               and system_open_plan(str(fm_file.parent), True, "linux", every, "org.kde.dolphin")[0][0] == "gdbus"  # a folder
+               and system_open_plan(str(fm_file), False, "linux", every, "org.kde.dolphin")[0][0] == "xdg-open")
+    shutil.rmtree(fm_file.parent, ignore_errors=True)
+    if sys.platform.startswith("linux"):
+        op_root = Path(tempfile.mkdtemp(prefix="zn-open-"))
+        saved_env, saved_frozen = dict(os.environ), globals()["FROZEN"]
+        try:
+            bin_dir = op_root / "bin"
+            bin_dir.mkdir()
+            record = op_root / "called.txt"
+            for tool, body in (("xdg-open", f'echo "xdg-open $1 LD=$LD_LIBRARY_PATH" >> "{record}"\nexit 0'),
+                               ("gdbus", f'echo "gdbus $@" >> "{record}"\nexit 1')):   # no FileManager1 here → falls back
+                (bin_dir / tool).write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+                (bin_dir / tool).chmod(0o755)
+            sample = op_root / "photo.png"
+            sample.write_bytes(b"x")
+            os.environ.update(PATH=str(bin_dir), LD_LIBRARY_PATH="/tmp/_MEIbundled",   # (only the fake tools: never a real one)
+                              LD_LIBRARY_PATH_ORIG="/usr/lib/mine")
+            globals()["FROZEN"] = True   # like the AppImage
+            op_logs: list[tuple[str, str]] = []
+            opener = type("OpenNode", (), {n: ZeroNodeApp.__dict__[n] for n in ("_open_path", "_system_open", "_web_notice")})()
+            opener.log = opener._post_log = lambda tag, msg: op_logs.append((tag, msg))
+            opener._system_open(str(sample), True)      # show in folder
+            opener._system_open(str(sample), False)     # open
+            (bin_dir / "xdg-open").write_text("#!/bin/sh\necho 'no application for image/png' >&2\nexit 3\n", encoding="utf-8")
+            opener._system_open(str(sample), False)     # nothing can open it: said clearly
+            opener._open_path(str(op_root / "gone.png"))
+            lines = record.read_text(encoding="utf-8").splitlines()
+            open_ok = (open_ok and lines[0].startswith("gdbus call") and "photo.png" in lines[0]
+                       and lines[1] == f"xdg-open {op_root} LD=/usr/lib/mine" and lines[2] == f"xdg-open {sample} LD=/usr/lib/mine"
+                       and len([m for t, m in op_logs if t == "err"]) == 2
+                       and "no application for image/png" in op_logs[-2][1] and "isn't there anymore" in op_logs[-1][1]
+                       and [n[1] for n in opener._notices] == ["err"] and "no application" in opener._notices[0][2])
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            globals()["FROZEN"] = saved_frozen
+            shutil.rmtree(op_root, ignore_errors=True)
+    check("open / show in folder: the file manager shows the file selected (or its folder opens); the app build's "
+          "library paths never reach the opener; a failure is said clearly; Windows and macOS commands",
+          open_ok, str(plan_linux[:2]))
+
+    # --- 🏷 Sticker manager: names, order, packs — and never anything outside the stickers folder ---
+    stk_root = Path(tempfile.mkdtemp(prefix="zn-stickers-"))
+    try:
+        book = StickerBook(stk_root / "stickers")
+        for pack, files in (("Cats", ["aa.png", "bb.png", "cc.webp"]), ("Dogs", ["dd.png"])):
+            (book.root / pack).mkdir()
+            for f in files:
+                (book.root / pack / f).write_bytes(b"\x89PNG\r\n\x1a\n")
+                book.added(pack, f, {"aa.png": "happy-cat", "bb.png": "0123456789abcdef"}.get(f, ""))
+        ids = {s["file"]: s["id"] for p in book.packs() for s in p["stickers"]}
+        names_ok = [s["name"] for s in book.packs()[0]["stickers"]] == ["happy cat", "", ""]   # (a hash isn't a name)
+        book.rename(ids["bb.png"], "Sleepy")
+        book.shift(ids["cc.webp"], -10_000)                                   # ⇤ first
+        order_ok = [s["file"] for s in book.packs()[0]["stickers"]] == ["cc.webp", "aa.png", "bb.png"]
+        book.move(ids["bb.png"], "Dogs")                                       # the name goes along
+        moved = next(s for p in book.packs() if p["name"] == "Dogs" for s in p["stickers"] if s["file"] == "bb.png")
+        renamed_pack = book.rename_pack("Cats", "Kittens")
+        book.shift_pack("Dogs", -1)
+        pack_order = [p["name"] for p in book.packs()]
+        kept_name = [s["name"] for p in book.packs() if p["name"] == "Kittens" for s in p["stickers"]]
+        new_ids = {s["file"]: s["id"] for p in book.packs() for s in p["stickers"]}
+        book.delete(new_ids["cc.webp"])
+        gone = book.delete_pack("Dogs")
+        safe = (book.new_pack("../../etc") == "etc" and not (stk_root / "etc").exists() and book.new_pack("Kittens") == ""
+                and book.rename_pack("Kittens", "../x") == "x" and (book.root / "x").is_dir()
+                and book.find("../../x") is None and book.delete_pack("..") == 0 and book.new_pack("") == "")
+        sticker_ok = (names_ok and order_ok and moved["name"] == "Sleepy" and not (book.root / "Cats").exists()
+                      and renamed_pack == "Kittens" and pack_order == ["Dogs", "Kittens"] and kept_name == ["", "happy cat"]
+                      and gone == 2 and not (book.root / "Dogs").exists() and safe
+                      and [s["file"] for p in book.packs() if p["name"] == "x" for s in p["stickers"]] == ["aa.png"]
+                      and StickerBook(stk_root / "stickers").packs()[0]["stickers"][0]["name"] == "happy cat")
+    finally:
+        shutil.rmtree(stk_root, ignore_errors=True)
+    check("sticker manager: stickers named after their files, renamed, reordered, moved between packs (names go along), "
+          "packs renamed, reordered and deleted — nothing outside the stickers folder",
+          sticker_ok, f"{pack_order} {kept_name}")
+
+    # --- A group invite clicked in a chat joins the group (it used to say "Unknown private group join…") ---
+    inv_root = Path(tempfile.mkdtemp(prefix="zn-invite-"))
+    real_tk = globals()["TK_AVAILABLE"]
+    try:
+        globals()["TK_AVAILABLE"] = False   # (no question window here: the click joins straight away)
+        host_groups = GroupManager(inv_root / "host")
+        hosted = host_groups.create_group("Book club", owner="ab" * 32)
+        invite = build_group_join_uri(hosted.name, hosted.secret.hex(), hosted.salt.hex(), hosted.owner, hosted.secret_epoch)
+        InviteNode = type("InviteNode", (), {n: ZeroNodeApp.__dict__[n] for n in (
+            "_handle_group_action", "_join_invite_link", "_join_group_core")} | {"TICKET_PREFIX": ZeroNodeApp.TICKET_PREFIX})
+        guest = InviteNode()
+        guest.groups, guest.inv_logs, guest.inv_pages = GroupManager(inv_root / "guest"), [], []
+        guest.log = lambda tag, msg: guest.inv_logs.append((tag, msg))
+        guest._load_page = guest.inv_pages.append
+        guest._sync_peer_tree = guest._announce_group = guest._sync_group_posts = guest._build_sidebar = lambda *_a: None
+        guest._web_asking = False
+        guest._handle_group_action(["join"], urlparse(invite))                     # first click: joins
+        joined = guest.groups.get(hosted.group_id)
+        guest._handle_group_action(["join"], urlparse(invite))                     # again: just opens it
+        guest._handle_group_action(["join"], urlparse("p2p://group/join?name=x"))  # broken invite
+        invite_ok = (joined is not None and joined.name == "Book club"
+                     and guest.inv_pages == [f"group:{hosted.group_id}"] * 2
+                     and not any("Unknown private group" in m for _t, m in guest.inv_logs)
+                     and any("already in 'Book club'" in m for _t, m in guest.inv_logs)
+                     and guest.inv_logs[-1] == ("err", "This group invite is incomplete — ask for a fresh one."))
+    finally:
+        globals()["TK_AVAILABLE"] = real_tk
+        shutil.rmtree(inv_root, ignore_errors=True)
+    check("group invites in chats: a click joins the group and opens it (already in it: just opens it); a broken "
+          "invite says so", invite_ok, str(guest.inv_logs[-3:]))
+
+    # --- Deleting a profile: only your other profiles, never the one in use, the main one or anything else ---
+    del_root = Path(tempfile.mkdtemp(prefix="zn-delprof-"))
+    saved = {k: globals()[k] for k in ("ZERONODE_HOME", "DEFAULT_PROFILE_HOME", "IDENTITIES_DIR")}
+    saved_key = _VAULT.get("key")
+    try:
+        ids_dir, main_dir = del_root / "identities", del_root / "main"
+        work, here, busy = ids_dir / "work", ids_dir / "home", ids_dir / "busy"
+        for folder in (main_dir, work, here, busy, ids_dir / ".decoy1234", del_root / "elsewhere"):
+            folder.mkdir(parents=True)
+            (folder / "identity_ed25519.pem").write_bytes(b"secret key " * 10)
+        (ids_dir / "link").symlink_to(del_root / "elsewhere")
+        globals().update(ZERONODE_HOME=here, DEFAULT_PROFILE_HOME=main_dir, IDENTITIES_DIR=ids_dir)
+        knock = socket.socket()
+        knock.bind((LOOPBACK_BIND, 0))
+        knock.listen(1)
+        (busy / INSTANCE_FILE).write_text(json.dumps({"port": knock.getsockname()[1], "token": "x"}), encoding="utf-8")
+        _VAULT["key"] = b"k" * 32                                   # (the running profile's key must stay)
+        problems = {n: profile_delete_problem(p) for n, p in (("here", here), ("main", main_dir), ("link", ids_dir / "link"),
+                                                               ("decoy", ids_dir / ".decoy1234"), ("busy", busy),
+                                                               ("outside", del_root / "elsewhere"), ("work", work))}
+        knock.close()
+        key_file = work / "identity_ed25519.pem"
+        overwritten = overwrite_sensitive_files(work) >= 1 and key_file.read_bytes() != b"secret key " * 10
+        deleted = delete_profile(work) >= 0 and not work.exists()
+        try:
+            delete_profile(here)
+            refused = False
+        except ValueError:
+            refused = True
+        delete_ok = (problems["work"] == "" and "switch to another profile" in problems["here"]
+                     and "main profile" in problems["main"] and all("isn't one of your profiles" in problems[k]
+                                                                    for k in ("link", "decoy", "outside"))
+                     and "open in another ZeroNode window" in problems["busy"] and overwritten and deleted and refused
+                     and here.exists() and main_dir.exists() and (del_root / "elsewhere").exists()
+                     and _VAULT.get("key") == b"k" * 32)
+    finally:
+        globals().update(saved)
+        _VAULT["key"] = saved_key
+        shutil.rmtree(del_root, ignore_errors=True)
+    check("profiles: another profile can be deleted (its keys overwritten first); never the one in use, the main "
+          "profile, links, hidden decoys, folders elsewhere or one open in another window",
+          delete_ok, json.dumps(problems)[:400])
+
+    # --- 🎞 GIF manager: favourites in order, names, hiding, adding and deleting your own ---
+    gl_root = Path(tempfile.mkdtemp(prefix="zn-giflib-"))
+    try:
+        thumbs_dir = gl_root / "thumbs"
+        thumbs_dir.mkdir()
+        chat_files = {}
+        for n, cid in enumerate(("a" * 64, "b" * 64)):
+            (thumbs_dir / f"{cid}.anim").write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+            os.utime(thumbs_dir / f"{cid}.anim", (1000 + n, 1000 + n))      # b is newer
+            chat_files[cid] = gl_root / f"chat-{n}-dancing-{'cat' if n == 0 else 'dog'}.gif"
+            chat_files[cid].write_bytes(b"GIF89a")
+        lib = GifLibrary(gl_root, thumbs_dir, lambda c: str(chat_files[c]) if c in chat_files else None)
+        newest_first = [i["id"] for i in lib.items()] == ["b" * 64, "a" * 64]
+        lib.favorite("a" * 64, True)
+        fav_first = [i["id"] for i in lib.items()][0] == "a" * 64
+        lib.rename("b" * 64, "Puppy party")
+        try:
+            from PIL import Image as _GI
+            src = gl_root / "my-own.gif"
+            frames = [_GI.new("RGB", (60, 40), c) for c in ((255, 0, 0), (0, 255, 0))]
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=100, loop=0)
+            added = lib.add(src)
+            not_gif = lib.add(gl_root / "chat-0-dancing-cat.gif")         # not a real picture
+        except ImportError:
+            added, not_gif = "", ""
+        if added:
+            lib.favorite(added, True)
+            lib.shift(added, -1)                                          # ◀ before "a"
+        order = [i["id"] for i in lib.items() if i["favorite"]]
+        lib.hide("b" * 64, True)
+        hidden_ok = "b" * 64 not in [i["id"] for i in lib.items()] and lib.find("b" * 64)["hidden"]
+        refused_chat_delete = not lib.delete("a" * 64) and chat_files["a" * 64].exists()
+        deleted = lib.delete(added) if added else True
+        lib_ok = (newest_first and fav_first and lib.find("b" * 64)["name"] == "Puppy party"
+                  and lib.find("a" * 64)["name"] == "chat 0 dancing cat" and hidden_ok and refused_chat_delete
+                  and lib.find("../x") is None and lib.find("zz") is None
+                  and (not added or (order == [added, "a" * 64] and not_gif == "" and deleted
+                                     and not list((gl_root / GIFS_DIR).glob(f"{added}.*"))))
+                  and GifLibrary(gl_root, thumbs_dir, lambda c: None).items() == [])
+    finally:
+        shutil.rmtree(gl_root, ignore_errors=True)
+    check("GIF manager: newest first, ⭐ favourites first in your order, renamed, hidden from the panel (the chat keeps "
+          "it), your own GIFs added and deleted — chat GIFs can't be deleted", lib_ok, "")
+
+    # --- Profiles: switching starts the same ZeroNode again (the AppImage file, the .exe, or zeronode.py) ---
+    relaunch = (relaunch_command(True, {"APPIMAGE": "/home/u/ZeroNode.AppImage", "APPDIR": "/tmp/.mount_x"},
+                                 "/tmp/.mount_x/usr/bin/zeronode", ["--classic", "--start-minimized"]),
+                relaunch_command(True, {}, r"C:\Apps\ZeroNode.exe", []),
+                relaunch_command(False, {}, "/usr/bin/python3", ["--no-tor"]))
+    check("profiles: switching starts ZeroNode again the right way (AppImage file, not its mount; the .exe; Python + "
+          "zeronode.py) and the window shows; profile names read well",
+          relaunch[0] == ["/home/u/ZeroNode.AppImage", "--classic"] and relaunch[1] == [r"C:\Apps\ZeroNode.exe"]
+          and relaunch[2] == ["/usr/bin/python3", str(Path(__file__).resolve()), "--no-tor"]
+          and profile_label("main", DEFAULT_PROFILE_HOME) == "Main"
+          and profile_label("work-stuff", IDENTITIES_DIR / "work-stuff") == "work stuff", str(relaunch))
 
     # --- Search never shows private-group files to non-members ---
     not_member = type("GM", (), {"get": lambda _s, _gid: None})()
@@ -37500,7 +39633,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             app._on_close()
     print(f"{APP_NAME} stopped.", flush=True)
     if getattr(app, "_restart_home", None):
-        restart_with_home(app._restart_home)  # identity switch
+        restart_with_home(app._restart_home)  # profile switch
     return 0
 
 

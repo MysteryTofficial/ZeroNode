@@ -157,7 +157,8 @@ class WebServer:
         self.backend, self.host, self.port, self.tls = backend, host, port, tls
         self.server: Optional[asyncio.AbstractServer] = None
         self.sessions: dict[str, dict[str, Any]] = {}
-        self.failures: dict[str, list[float]] = {}
+        self.failures: dict[str, list[float]] = {}                # address -> wrong (or still being checked) passwords
+        self._hashing = asyncio.Semaphore(2)                      # scrypt needs 32 MB and a core per check
         self.downloads: dict[str, tuple[Path, str, float]] = {}   # token -> (file, name, expires)
         self.uploads: dict[str, tuple[Path, float]] = {}          # token -> (file, when)
         self.auto_tokens: dict[str, float] = {}                   # one-time sign-in for the desktop window
@@ -293,6 +294,19 @@ class WebServer:
             result = await self.backend.watch(_q(query, "cid"))
         elif method == "POST" and path == "/api/watch":
             result = await self.backend.watch(str(data.get("cid", "")), data)
+        elif method == "GET" and path == "/api/stickers":   # 🏷 the sticker panel
+            result = await self.backend.stickers()
+        elif method == "POST" and path == "/api/stickers/send":
+            result = await self.backend.sticker_send(str(data.get("iid", "")), str(data.get("id", "")))
+        elif method == "GET" and path == "/api/klipy":   # 🎞 GIF search (through Tor, by ZeroNode itself)
+            try:
+                page = int(_q(query, "page") or 1)
+            except ValueError:
+                page = 1
+            result = await self.backend.klipy_search(_q(query, "q"), page)
+        elif method == "POST" and path == "/api/klipy/send":
+            result = await self.backend.klipy_send(str(data.get("iid", "")), str(data.get("slug", "")),
+                                                   str(data.get("cid", "")))
         elif method == "GET" and path == "/api/conversations":
             result = {"items": await self.backend.conversations()}
         elif method == "GET" and path == "/api/nav":
@@ -332,13 +346,22 @@ class WebServer:
             result = await self.backend.send(str(data.get("iid", "")), str(data.get("text", "")),
                                              str(data.get("upload", "")), str(data.get("path", "")), local, at)
         elif method == "GET" and path == "/api/state":
-            result = dict(await self.backend.state(), local=local)
+            result = dict(await self.backend.state(_q(query, "since")), local=local)
+        elif method == "GET" and path.startswith("/res/full/"):   # 🖼 a picture at viewing size (the zoomable viewer)
+            data = await self.backend.full_image(path[len("/res/full/"):])
+            if data is None:
+                return await self._send(writer, 404, b"", "text/plain")
+            ctype = "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else \
+                "image/gif" if data[:6] in (b"GIF87a", b"GIF89a") else "image/png"
+            return await self._send(writer, 200, data, ctype, cache=True)
         elif method == "GET" and path.startswith("/res/"):
             parts = path.split("/")
             png = self.backend.resource(parts[2], parts[3]) if len(parts) == 4 else None
             if png is None:
                 return await self._send(writer, 404, b"", "text/plain")
-            return await self._send(writer, 200, png, "image/png", cache=True)
+            ctype = "image/webp" if png[:4] == b"RIFF" and png[8:12] == b"WEBP" else \
+                "image/gif" if png[:6] in (b"GIF87a", b"GIF89a") else "image/png"   # (a GIF's animated preview)
+            return await self._send(writer, 200, png, ctype, cache=True)
         elif method == "GET" and path.startswith("/api/file/"):
             file_path = self.backend.file_path(path[len("/api/file/"):])
             if file_path is None:
@@ -396,9 +419,13 @@ class WebServer:
         except (ValueError, AttributeError):
             password = ""
         stored = self.backend.password_hash()
-        ok = bool(stored) and await asyncio.get_running_loop().run_in_executor(None, check_web_password, password, stored)
+        # Counted BEFORE the (slow) check, so many tries sent at once can't all slip past the limit.
+        self.failures = {who: times for who, times in self.failures.items() if now - times[-1] < 900}
+        self.failures[peer] = recent + [now]
+        async with self._hashing:
+            ok = bool(stored) and await asyncio.get_running_loop().run_in_executor(
+                None, check_web_password, password, stored)
         if not ok:
-            self.failures[peer] = recent + [now]
             self.backend.log("err", f"Web interface: wrong password from {peer}.")
             await asyncio.sleep(1.0)
             return await self._send(writer, 403, b'{"error":"Wrong password."}', "application/json")
@@ -488,6 +515,8 @@ class WebServer:
         rows = [f"HTTP/1.1 {status} {reason}", f"Content-Type: {ctype}", f"Content-Length: {length}",
                 "Connection: close", "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer",
                 f"Content-Security-Policy: {csp}", "X-Frame-Options: SAMEORIGIN",
+                # 🎤 only the interface itself may ask for the microphone (voice messages) — pages and websites never
+                "Permissions-Policy: camera=(), geolocation=(), payment=(), usb=(), microphone=" + ("()" if frame else "(self)"),
                 "Cache-Control: " + ("private, max-age=3600" if cache else "no-store")]
         if self.tls is not None:
             rows.append("Strict-Transport-Security: max-age=31536000")

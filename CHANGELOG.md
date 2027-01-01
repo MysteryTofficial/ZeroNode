@@ -1,5 +1,81 @@
 # Changelog
 
+## 8.3.0-alpha
+
+- **Security — a removed group member can't come back with a new identity:** kick and ban now change the group's key by
+  themselves. Before, only the old identity was refused, and with the key they still had, a fresh one was let in. Known
+  members get the new key automatically (also if they were offline); invite links and limited invite links made
+  before stop working, so share a new one. If an admin removes someone, the owner's ZeroNode changes the key as soon as
+  it hears of it; until then (at most 7 days) nobody unknown is let in. **If you removed someone with an older
+  version, press 🔑 Rotate secret once.** Groups without an owner can't change their key.
+- **Security — handshakes can't be replayed:** the signature now also covers the time and whom the handshake is for.
+  Before, someone you had once connected to could sign in to others in your name later: they couldn't read anything,
+  but made you look online and drew your messages to themselves until the keys were renewed. Versions up to 8.2.0
+  can still connect; their own handshakes stay replayable until they update.
+- **Security — web interface:** many passwords sent at the same moment no longer slip past the limit of 5 wrong tries.
+- Fix: messages for offline group members weren't left with friends after a restart, until you had met the member again
+  (their encryption key wasn't saved).
+- Fix: after unlinking two devices, friends could go on accepting the other device as you — when it was unlinked there
+  and not here, they never heard of it.
+- Fix: a malformed device list from a peer caused an internal error (only the connection to that peer was closed).
+- **GIFs play in every chat:** friend chats, groups and channels now show GIFs (and animated WebP) moving in the new
+  window and the web interface — an animated preview, re-encoded like every picture preview (no hidden metadata,
+  small). GIFs already in your chats get theirs in the background. Animated stickers stay animated too. (The classic
+  window still shows the first frame.)
+- **🎞 GIF button:** shows the GIFs from your chats (sent, received, picked before) — search them by name and send
+  one again with a click; nothing to set up, nothing leaves the computer. **Optional KLIPY search** for whoever
+  wants more: turn it on with your own free key (Settings → Privacy & safety → 🎞 GIFs). It goes through Tor on a
+  circuit of its own; the window itself never talks to KLIPY, and the GIF you pick is sent like any picture (friends
+  never contact KLIPY).
+- **🎤 Voice messages in the new window, the web interface and on the phone:** click 🎤, talk, click ⏹ — recorded in
+  the page as the same 16 kHz WAV as the classic window (everyone can play it), and played right in the chat. The
+  Linux window may now use the microphone (only ZeroNode's own page, never the camera); a window that can't falls back
+  to the app's own recorder. Only the interface may ask for the microphone — pages and websites never can.
+- **👤 Profiles in the sidebar:** see which profile you're in and switch, or make a new one (Work, Personal, …), from
+  the bottom of the sidebar. Switching now works in the new window too, and restarts cleanly in the AppImage and the
+  Windows app. Another device's browser can't switch your profile.
+- **💾 Export a chat with its files:** a .zip with a readable page (pictures shown, voice and audio playable, every file
+  linked), a group's channels as sections, polls and events kept. Also works from the web interface (it downloads).
+- **🏷 New sticker panel:** Recent first, a tab per pack, search by name, one click sends; animated stickers move.
+  **Settings → 🏷 Stickers** is a sticker manager: rename stickers, reorder them, move them between packs, delete them;
+  make, rename, reorder and delete packs. New stickers are named after their file. "Save as sticker" on a GIF now
+  keeps it animated.
+- **🗑 Delete a profile** (Settings → You & your devices → Profiles): type its name to confirm; its private files
+  are overwritten first, then the whole profile goes. Not the one you're using (switch first), not the main profile,
+  not one that's open in another ZeroNode window — and only on the computer itself, never from another device.
+- **Chat bubbles are the default** message style in the new window and the web interface. Profiles still on
+  "lines" switch once (not when you'd picked a ready-made "lines" look); Layout & look switches back any time.
+- **⚙ Settings → 🎞 GIFs**, a GIF manager like the sticker one: ⭐ favourites (first in the GIF panel, in your
+  order), rename GIFs so the panel's search finds them, hide a GIF from the panel (the chat keeps it), add your own
+  GIFs and delete those. KLIPY's settings moved here too; the GIF panel has a **Manage…** button.
+- **🖼 Pictures and GIFs open big:** click one in a chat, channel, the media page or the details panel. Zoom with the
+  mouse wheel (where the pointer is), a pinch, + / − or a double click/tap; drag to move around; ← → or a swipe for the
+  other pictures on the page; Esc or a click beside it closes. The preview shows at once, then a sharper version
+  (re-encoded — no hidden metadata — phone photos the right way up, GIFs still animated).
+- **Groups open where you left off:** clicking a group in the sidebar opens the channel you were in last there (kept
+  across restarts). "About this group" is still at the top of the group's column; a channel that was removed meanwhile
+  falls back to the group's page. (On a phone a group still shows its list of channels first.)
+- Fix (new window on Linux): a chat or channel sometimes went blank until you scrolled. Every update reloaded the
+  whole page, and WebKitGTK sometimes didn't draw a page that was just reloaded and scrolled. Updates (new messages,
+  typing, sending) now change the page in place — no reload, your scroll position kept, at the newest message when
+  you were there — and a full load gets a nudge that makes it draw. A playing voice message or video is no longer cut
+  off by an update.
+- Fix: **open** and **show in folder** did nothing (Linux and Windows). In the Linux app the system's opener and the
+  file manager inherited the app's own library paths and crashed at start; on Windows the new window's clicks ran on
+  a thread where the shell's "open" quietly does nothing. Now the opener starts cleanly, and if nothing could open a
+  file ZeroNode says why and where the file is instead of staying silent.
+- Fix: **show in folder** still did nothing. On Windows, Explorer ignored the request for paths with spaces (it needs
+  `/select,"path"`). On Linux, the file manager asked over D-Bus often opened *behind* the window on Wayland; now your
+  default file manager (Dolphin, Files, Nemo, Caja) is started directly with the file selected, so it comes to the
+  front — D-Bus and then simply opening the folder are the fallbacks. The activity log says which way was used.
+- Fix: clicking a group invite in a chat (private or group) said "Unknown private group join… (join it first)" instead
+  of joining. Now it asks once, joins and opens the group (already in it: it just opens it).
+- Fix: a voice message recorded in the classic window always went to #general, even when another channel was open.
+- Fix: a deleted website (or a listed group you left) stayed in ZeroNode search — yours and your peers' — for up
+  to 45 days. It now leaves your search at once and peers get a signed "no longer listed" the next time you're
+  connected. Sites their owner deleted are hidden from results too. Already-deleted ones are cleaned up on the next
+  start.
+
 ## 8.2.0-alpha
 
 - **New interface (step 1 of the redesign):** the desktop app now opens in a modern window — the same interface as

@@ -190,8 +190,9 @@ Open your friend under **💬 Chats** and type in the **bar at the bottom**; **E
 | 😊 | Emoji |
 | 🖼 | Send an image or meme — it shows right in the chat |
 | 📎 | Send any file — only this friend can download it; it's never listed publicly |
-| 🎤 | Record a voice message (click again to send); it plays with **▶ play** |
-| 🏷 | Stickers: your own packs (**＋ Add images…**), or **🏷 save as sticker** under an image someone sent |
+| GIF | The GIFs from your chats (sent, received, picked before) — search them by name, send one again with a click; nothing to set up, nothing leaves the computer. **Optional: KLIPY** adds search in KLIPY's big GIF library — turn it on with your own free KLIPY key in Settings → 🎞 GIFs. **Manage…** (or Settings → 🎞 GIFs) organises them: ⭐ favourites first in your order, rename them (the search finds your names), hide one from the panel (the chat keeps it), add your own GIFs and delete those. ZeroNode asks KLIPY **through Tor** (KLIPY never sees your IP); the GIF you pick is sent like any picture, so friends never contact KLIPY. KLIPY sees your searches under a random id for this profile |
+| 🎤 | Record a voice message: click 🎤, talk, click ⏹ to send (✕ or Esc throws it away; up to 5 minutes). In the new window and the web interface it plays right in the chat. In a browser on another device the microphone works only on the **https://** address (browsers allow it only on secure pages); the browser asks you once |
+| 🏷 | Stickers: a panel with **🕘 Recent** and a tab per pack, search by name, one click sends (animated stickers move). **＋ Add stickers** from your pictures (GIFs stay animated), or **🏷 save as sticker** under a picture someone sent. **Manage…** opens Settings → 🏷 Stickers: rename stickers, change their order (⇤ ◀ ▶), move them to another pack (📦), delete them; make, rename, reorder (↑ ↓) and delete packs. Deleting a sticker doesn't remove it from chats where you sent it |
 
 Under every message: **↩ reply** (quotes it), quick reactions (👍 ❤️ 😂 😮), **✏ edit** and **🗑 delete** (your
 own messages — changed or removed on both computers), **📌 pin** (pinned messages are listed at the top of the
@@ -199,8 +200,9 @@ chat). At the top of every chat (private and group):
 
 - **🔍 search** finds messages in this chat.
 - **🔕 mute** — no sound or pop-up from this chat (the unread count still shows).
+- **🖼 pictures** — click a picture or GIF to see it big: mouse wheel or pinch to zoom, drag to move, ← → for the next one, Esc to close (new window and web interface).
 - **🖼 media** — every photo, voice message and file ever shared in the chat, in one place.
-- **💾 export** — save the chat as a readable web page (.html) or plain text (.txt). That file is **not encrypted**.
+- **💾 export** — save the chat as a **.zip** with every file: open `index.html` in any browser — pictures show, voice messages and audio play, files open from their links; a group's channels each get a section, polls and events are kept. Files that were never downloaded are named but not included. Or save just a web page (.html) or plain text (.txt). The copy is **not encrypted**.
 
 **Drag and drop:** drop files on the window to send them into the open chat, into a group (on the group's pages),
 or to share them (anywhere else) — ZeroNode always asks first.
@@ -426,11 +428,15 @@ a group you're already in again changes nothing.
 
 Owners can promote/demote, ban and rotate the key from the group page (admins can promote, demote and ban):
 - **Ban / kick:** the member gets nothing from the group any more (no messages, files or new key), and is told so.
+  The group's key is changed by itself, so they can't come back with a new identity; members get the new key
+  automatically, and all invite links made before are dead — share a new one. Only the owner's ZeroNode can change
+  the key: if an admin removes someone while the owner is offline, nobody new is let in until the owner is back (for
+  up to 7 days). A second identity that was already in the group before has to be removed too.
 - **🔒 Disable invite:** nobody new gets in, even with the link; existing members aren't affected.
 - **🎟 Limited invite link:** valid for 1 hour … 30 days and/or for 1, 5 or 25 people. It doesn't contain the
   group's key — your ZeroNode checks it and lets the person in — so an expired or used-up link is really dead (you
   need to be online when it's used). Active links are listed on the group page with **revoke**.
-- **🔑 Rotate secret:** makes old invite links useless. Members who were offline at that moment get the new key
+- **🔑 Rotate secret:** changes the key by hand and makes old invite links useless. Members who were offline at that moment get the new key
   automatically when they next connect; banned members don't.
 - Role, ban, invite and rule changes are signed and kept, so members who were offline catch up when they come back,
   and an old change can't be replayed to undo a newer one.
@@ -505,7 +511,7 @@ updates install themselves.
 | 🎭 Decoy password | A second password that opens a separate, harmless profile instead of yours — for when someone forces you to unlock. Your files don't show whether a decoy exists. Open the decoy once yourself and make it look used |
 | 💾 Full backup | Identity, friends, chats, groups, settings, websites and blogs in one encrypted file (⋯ menu or Settings → Your address). Restoring creates a separate identity |
 | 🌍 Language | Deutsch, Español, Français, Magyar for the window's navigation, toolbar, menu, input bar, page titles and the Home page |
-| Identities | Separate identities (keys, friends, chats) — e.g. one for a public site. Switching restarts ZeroNode |
+| 👤 Profiles | Separate profiles — each its own identity, friends, groups and chats, nothing links them (e.g. Work and Personal, or one for a public site). Switch or make one with 👤 at the bottom of the sidebar (or Settings → You & your devices); ZeroNode closes and opens again with it. **🗑 delete** removes another profile for good (type its name to confirm; its keys and chats are overwritten first) — not the one in use, not the main profile. Only on the computer itself, not from another device's browser |
 | 📂 Downloads folder | Where downloaded files are saved (Settings → Files & downloads). Files you downloaded before stay where they are |
 | ⬇⬆ Bandwidth / ⏯ | Download and upload limits; pause and resume every transfer |
 | 🎨 Theme & text size | Dark or light; page text 90–150 % |

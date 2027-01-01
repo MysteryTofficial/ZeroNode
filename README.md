@@ -86,7 +86,8 @@ Start it from a normal terminal or the launcher, not from the built-in terminal 
   guestbook; whole folders shared as one item; friend-request spam protection (proof-of-work + rate limits);
   window translations (de/es/fr/hu); keyboard navigation and read-aloud.
 - **Privacy controls:** invisible mode, stealth mode (Tor client authorization: only friends can reach you),
-  password-encrypted profile, emergency wipe, separate identities, Tor bridges in Settings.
+  password-encrypted profile, emergency wipe, separate profiles (switch from the sidebar), Tor bridges in Settings;
+  any chat exported with its files as a readable .zip.
 - **Websites inside ZeroNode:** publish a folder as a static website that exists only inside the ZeroNode
   network (no server, no web or onion address), shared with everyone on ZeroNode, friends only or the members of
   one private group, and
@@ -286,8 +287,8 @@ previews) and are imported by it. Start ZeroNode with `zeronode.py` as before.
 Single process: a Tk main thread and an asyncio runtime on a background thread (`AsyncRuntime`).
 
 - **Identity:** Ed25519 + X25519 keys (`0600`); node id = `BLAKE3("ZeroNode-ID:" + ed25519_pub)`.
-- **Sessions** (`PeerSessionManager`): signed `hello`/`hello_ack` with ephemeral X25519 keys, timestamp
-  and nonce-replay checks; session key = HKDF(static DH ‖ ephemeral DH) for forward secrecy; `sealed`
+- **Sessions** (`PeerSessionManager`): signed `hello`/`hello_ack` with ephemeral X25519 keys, bound to
+  the time and the node they're for (`bound_nonce`), timestamp and nonce-replay checks; session key = HKDF(static DH ‖ ephemeral DH) for forward secrecy; `sealed`
   ChaCha20-Poly1305 messages with counter nonces and a replay window; encrypted keepalives (peers silent
   for 150 s are dropped with their keys); authenticated roaming so a session survives a reconnect.
 - **Tor** (`EmbeddedTor`, `TorTransportManager`): bundled Tor launched with argv-only config, cookie
@@ -306,8 +307,8 @@ Single process: a Tk main thread and an asyncio runtime on a background thread (
   seek table), WAV/AVI/WebP (metadata chunks), ZIP family incl. DOCX/XLSX/PPTX/ODF/EPUB (authors, edit
   ids, dates, home paths, embedded images), PDF (info dictionary, XMP, compressed object streams —
   in place, length-preserving).
-- **Groups:** encrypted posts, chat/forum, signed governance (roles, bans, secret rotation), ratio
-  policies.
+- **Groups:** encrypted posts, chat/forum, signed governance (roles, bans, secret rotation — automatic after
+  every kick or ban), ratio policies.
 - **GUI:** dark Tk shell with an embedded (sanitized, network-disabled) HTML view.
 
 ---

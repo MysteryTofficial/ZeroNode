@@ -73,9 +73,12 @@ APP_HTML = """<!doctype html>
   <form id="composer" hidden>
     <button type="button" id="attach" class="icon-btn" aria-label="Send a file" data-icon="attach"></button>
     <button type="button" id="emoji" class="icon-btn" aria-label="Emoji">😊</button>
-    <button type="button" id="stickers" class="icon-btn" aria-label="Stickers">🏷</button>
+    <button type="button" id="stickers" class="icon-btn" aria-label="Stickers" title="Stickers" aria-controls="stickerpanel" aria-expanded="false">🏷</button>
+    <button type="button" id="gif" class="icon-btn" aria-label="Search GIFs (KLIPY)" title="Search GIFs (KLIPY)" aria-controls="gifs" aria-expanded="false"><b class="gif-mark">GIF</b></button>
     <label for="msg" class="sr">Message</label>
     <textarea id="msg" rows="1" placeholder="Message — Enter sends, Shift+Enter makes a new line. Drop files here to send them."></textarea>
+    <button type="button" id="voice-cancel" class="icon-btn" aria-label="Throw the recording away" title="Throw it away" hidden>✕</button>
+    <button type="button" id="voice" class="icon-btn" aria-label="Record a voice message" title="Record a voice message (click again to send)">🎤</button>
     <button type="button" id="later" class="icon-btn" aria-label="Send later" title="Send later">⏱</button>
     <button type="submit" id="send" class="primary">Send</button>
   </form>
@@ -96,6 +99,38 @@ APP_HTML = """<!doctype html>
     <path id="t-area" class="area" d=""/><polyline id="t-line-down" class="down" points=""/><polyline id="t-line-up" class="up" points=""/></svg>
   <div class="legend"><span><i class="sw down"></i>download</span><span><i class="sw up"></i>upload</span><span class="muted">last 10 minutes · everything goes through Tor</span></div>
   <h3>Where it goes today</h3><div id="t-cats"></div>
+</section>
+<div id="lightbox" role="dialog" aria-modal="true" aria-label="Picture" hidden>
+  <div id="lb-stage"><img id="lb-img" alt="" draggable="false"></div>
+  <div id="lb-bar"><span id="lb-caption"></span>
+    <span class="lb-tools">
+      <button type="button" id="lb-prev" aria-label="Previous picture" title="Previous (←)">‹</button>
+      <button type="button" id="lb-next" aria-label="Next picture" title="Next (→)">›</button>
+      <button type="button" id="lb-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+      <button type="button" id="lb-zoom" aria-label="Fit to the window, or actual size" title="Fit / actual size (0)">100%</button>
+      <button type="button" id="lb-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+      <button type="button" id="lb-close" aria-label="Close" title="Close (Esc)">✕</button>
+    </span></div>
+</div>
+<section id="stickerpanel" class="panel" role="dialog" aria-modal="false" aria-labelledby="stk-title" hidden>
+  <div class="panel-head"><h2 id="stk-title">Stickers</h2>
+    <button type="button" id="stk-close" class="icon-btn" aria-label="Close" data-icon="close"></button></div>
+  <label for="stkq" class="sr">Search stickers</label>
+  <input id="stkq" type="search" placeholder="Search stickers by name" autocomplete="off" spellcheck="false">
+  <div id="stktabs" role="tablist" aria-label="Sticker packs"></div>
+  <div id="stkgrid" role="tabpanel" aria-live="polite"></div>
+  <div class="gif-foot"><button type="button" id="stkadd">＋ Add stickers</button>
+    <button type="button" id="stkmanage">Manage…</button></div>
+</section>
+<section id="gifs" class="panel" role="dialog" aria-modal="false" aria-labelledby="gifs-title" hidden>
+  <div class="panel-head"><h2 id="gifs-title">GIFs</h2>
+    <button type="button" id="gifs-close" class="icon-btn" aria-label="Close" data-icon="close"></button></div>
+  <label for="gifq" class="sr">Search GIFs</label>
+  <input id="gifq" type="search" placeholder="Search GIFs" autocomplete="off" spellcheck="false">
+  <div id="gifgrid" aria-live="polite"></div>
+  <div class="gif-foot"><button type="button" id="gifmore" hidden>More</button>
+    <span class="muted small">Powered by <b>KLIPY</b> · searched through Tor</span>
+    <button type="button" id="gifmanage">Manage…</button></div>
 </section>
 <div id="toasts" aria-live="polite"></div>
 <div id="modal" hidden><form id="mform" role="dialog" aria-modal="true" aria-labelledby="mtitle"><h3 id="mtitle"></h3><p id="mtext"></p><div id="mfields"></div>
@@ -278,6 +313,40 @@ background:var(--panel);border:1px solid var(--line)}#watchbar[hidden]{display:n
 #composer{display:flex;gap:8px;align-items:flex-end;padding:10px 14px;border-top:1px solid var(--line);background:var(--panel)}
 #composer[hidden]{display:none}#msg{flex:1;resize:none;max-height:180px;min-height:40px}
 #composer.drag{outline:2px dashed var(--accent);outline-offset:-6px}
+#gif .gif-mark{font-size:.72rem;letter-spacing:.02em;border:1.5px solid currentColor;border-radius:5px;padding:1px 4px}
+#gifs{top:auto;bottom:84px;width:min(560px,calc(100vw - 28px));max-height:min(72vh,640px);display:flex;flex-direction:column;gap:10px}
+#gifs[hidden]{display:none}#gifq{width:100%}
+#gifgrid{overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;min-height:120px}
+#gifgrid .gifitem{padding:0;border:0;border-radius:8px;overflow:hidden;background:var(--raised);aspect-ratio:1;cursor:pointer}
+#gifgrid .gifitem img{width:100%;height:100%;object-fit:cover;display:block}
+#gifgrid .gifitem:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#gifgrid p{grid-column:1/-1;margin:8px 2px}#gifgrid .gif-head{margin:4px 2px 0;font-size:.75rem;font-weight:600;
+text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}.gif-foot{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#lightbox{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.9);display:flex;flex-direction:column}
+#lightbox[hidden]{display:none}
+#lb-stage{flex:1;position:relative;overflow:hidden;touch-action:none;cursor:zoom-out}
+#lb-stage.zoomed{cursor:grab}#lb-stage.dragging{cursor:grabbing}
+#lb-img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;max-height:none;user-select:none;
+-webkit-user-select:none;cursor:zoom-in;image-rendering:auto}#lb-stage.zoomed #lb-img{cursor:inherit}
+#lb-bar{display:flex;align-items:center;gap:10px;padding:8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+color:#fff;background:rgba(0,0,0,.55)}
+#lb-caption{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.88rem;opacity:.85}
+.lb-tools{display:flex;gap:6px;flex:none}
+#lb-bar button{background:rgba(255,255,255,.14);border-color:transparent;color:#fff;min-width:40px;min-height:40px}
+#lb-bar button:hover{background:rgba(255,255,255,.24)}#lb-zoom{min-width:66px;font-variant-numeric:tabular-nums}
+#lb-bar button[hidden]{display:none}
+#stickerpanel{top:auto;bottom:84px;width:min(560px,calc(100vw - 28px));max-height:min(72vh,640px);display:flex;flex-direction:column;gap:10px}
+#stickerpanel[hidden]{display:none}#stkq{width:100%}
+#stktabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;flex:none}
+#stktabs button{white-space:nowrap;min-height:32px;border-radius:16px;padding:0 12px}
+#stktabs button[aria-selected="true"]{background:var(--select);border-color:var(--accent);font-weight:600}
+#stkgrid{overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;min-height:110px}
+#stkgrid .stk{padding:4px;border:0;border-radius:10px;background:transparent;aspect-ratio:1;cursor:pointer;display:flex;
+align-items:center;justify-content:center}#stkgrid .stk:hover{background:var(--raised)}
+#stkgrid .stk img{max-width:100%;max-height:100%;object-fit:contain}
+#stkgrid .stk:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#stkgrid p{grid-column:1/-1;margin:8px 2px}
+#voice.rec{width:auto;padding:0 10px;color:#fff;background:#d93a3a;border-color:#d93a3a;font-variant-numeric:tabular-nums}
+#composer.recording #msg{opacity:.5}
 #tabs{display:none}
 .panel{position:fixed;top:64px;right:14px;width:min(640px,94vw);background:var(--panel);border:1px solid var(--line);border-radius:14px;
 padding:16px 18px;box-shadow:var(--shadow);z-index:8}
@@ -330,6 +399,14 @@ body.login{display:flex;align-items:center;justify-content:center;height:100vh}
 #up{display:none}
 #install{align-items:center;gap:12px;padding:12px 14px;border-radius:14px;background:var(--select);border:1px solid var(--accent);
 box-shadow:var(--shadow)}#install[hidden]{display:none}#install .grow{flex:1;font-size:.85rem}#install b{display:block;font-size:.95rem}
+#profile{display:flex;align-items:center;gap:10px;width:100%;margin-top:8px;padding:8px;border-radius:10px;border:1px solid var(--line-soft);
+background:transparent;color:var(--text);text-align:left;line-height:1.2;min-height:48px}
+#profile:hover:not(:disabled){background:var(--raised)}#profile:disabled{opacity:1;cursor:default}
+#profile .avatar{flex:none;width:30px;height:30px;border-radius:15px;display:inline-flex;align-items:center;justify-content:center;
+background:var(--accent);color:#fff}#profile .label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#profile .swap{color:var(--muted)}
+body.rail #profile .label,body.rail #profile .swap,body.listmode:not(.wide) #profile .label,
+body.listmode:not(.wide) #profile .swap{display:none}body.rail #profile,body.listmode:not(.wide) #profile{justify-content:center;padding:6px 0}
 #side .server-note{margin:10px 8px 0;padding:10px 12px;border-radius:10px;background:var(--raised);color:var(--muted);font-size:.78rem}
 body.rail #side .server-note,body.listmode:not(.wide) #side .server-note{display:none}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -373,6 +450,7 @@ window.addEventListener("unhandledrejection", (e) => reportError("promise: " + (
 let csrf = "", iid = "home", digest = "", back = [], fwd = [], busy = false, composerOn = false, local = false;
 let navItems = [];
 let canPick = false;   // the app's own window can open the system's file dialog
+let profiles = [];     // 👤 your profiles (separate identities); switching restarts ZeroNode
 let deviceName = "";   // this ZeroNode's name (shown to browsers on other devices)
 
 // -- icons (simple stroke drawings, 24x24) ----------------------------------------------------------------------
@@ -408,6 +486,8 @@ const ICONS = {
   settings_notifications: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
   settings_files: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13l3 3 3-3",
   settings_web: "M3 4h18v12H3zM8 20h8M12 16v4",
+  settings_stickers: "M4 4h12l4 4v12H4zM16 4v4h4M9 13h.01M15 13h.01M9 16.5c1.7 1.3 4.3 1.3 6 0",
+  settings_gifs: "M3 5h18v14H3zM8 10H6.5v4H8v-1.5M11 10v4M14 14v-4h2.5M14 12h2",
   plus: "M12 5v14M5 12h14",
   admin: "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4",
 };
@@ -443,18 +523,64 @@ function setMeta(p) {
   markNav();
 }
 
-async function loadPage(keepScroll) {
+// WebKitGTK (the Linux window) sometimes leaves a frame that was just loaded and scrolled unpainted — the chat looked
+// gone until you scrolled. So: a refresh of the same page swaps its content in place (no reload, no blank frame),
+// and after a real load the frame gets a nudge that makes it paint.
+let frameIid = "";   // the page the frame shows now ("" while one is loading)
+function repaintFrame(d) {
+  const b = d && d.body; if (!b) return;
+  b.style.transform = "translateZ(0)"; void b.offsetHeight;
+  requestAnimationFrame(() => { b.style.transform = ""; void b.offsetHeight; });
+}
+function settleScroll(d, where) {   // where: "bottom" (a chat: the newest message) or a position
+  const se = d.scrollingElement; if (!se) return;
+  const apply = () => { se.scrollTop = where === "bottom" ? se.scrollHeight : where; };
+  apply();
+  requestAnimationFrame(() => { apply(); repaintFrame(d); });
+  if (where === "bottom") {   // pictures that arrive later make the chat taller: stay at the newest message
+    for (const img of Array.from(d.images)) if (!img.complete) img.addEventListener("load", () => {
+      if (se.scrollHeight - se.scrollTop - se.clientHeight < 600) apply();
+    }, {once: true});
+  }
+}
+function mediaPlaying(d) { return !!d && Array.from(d.querySelectorAll("audio, video")).some((m) => !m.paused && !m.ended); }
+
+async function refreshInPlace(doc, openIds, toBottom) {
+  // the same page, newer: fetch it and swap the content into the frame that's already there
+  const r = await fetch("/view?iid=" + encodeURIComponent(iid) + "&t=" + Date.now(), {credentials: "same-origin"});
+  if (!r.ok || frameDoc() !== doc || frameIid !== iid) return false;
+  const fresh = new DOMParser().parseFromString(await r.text(), "text/html");
+  if (!fresh.body) return false;
+  const se = doc.scrollingElement, y = se ? se.scrollTop : 0;
+  const atBottom = !!se && se.scrollHeight - se.scrollTop - se.clientHeight < 80;
+  const root = doc.documentElement;
+  for (const a of Array.from(root.attributes)) if (!fresh.documentElement.hasAttribute(a.name)) root.removeAttribute(a.name);
+  for (const a of Array.from(fresh.documentElement.attributes)) root.setAttribute(a.name, a.value);
+  doc.body.replaceWith(doc.importNode(fresh.body, true));
+  markPictures(doc);
+  for (const id of openIds) { const el = doc.getElementById(id); if (el) el.open = true; }
+  settleScroll(doc, composerOn && (atBottom || toBottom) ? "bottom" : y);
+  enhanceFiles();
+  return true;
+}
+
+async function loadPage(keepScroll, toBottom) {
   const p = await api("/api/page?iid=" + encodeURIComponent(iid));
   digest = p.digest || ""; iid = p.iid || iid; setMeta(p);
   const doc = frameDoc();
   const y = keepScroll && doc && doc.scrollingElement ? doc.scrollingElement.scrollTop : 0;
   // a refresh (new message …) keeps open sections open, e.g. a chat's "More"
   const openIds = keepScroll && doc ? Array.from(doc.querySelectorAll("details[open][id]")).map((x) => x.id) : [];
+  if (keepScroll && !p.site && doc && doc.body && frameIid === iid) {
+    try { if (await refreshInPlace(doc, openIds, toBottom)) { $("bulk").hidden = true; return; } } catch (e) { /* fall back to loading it */ }
+  }
+  frameIid = "";
   frame.onload = () => {
     const d = frameDoc(); if (!d) return;
-    hookFrame();
+    frameIid = p.site ? "" : iid;
+    hookFrame(); markPictures(d);
     for (const id of openIds) { const el = d.getElementById(id); if (el) el.open = true; }
-    if (d.scrollingElement) d.scrollingElement.scrollTop = composerOn && !keepScroll ? 1e9 : y;
+    settleScroll(d, composerOn && !keepScroll ? "bottom" : y);
     enhanceFiles();
     startWatch();   // (the player: the bar and the sync hooks; elsewhere it just hides the bar)
   };
@@ -469,7 +595,10 @@ async function loadPage(keepScroll) {
   frame.src = p.site ? p.site : "/view?iid=" + encodeURIComponent(iid) + "&t=" + Date.now();
 }
 
+const lastChannel = {};   // "group:<id>" → its channel you opened last (ZeroNode remembers it too, for next time)
 async function go(next, remember = true) {
+  const chan = /^(group:[0-9a-f]{64}):chat(:[^:]+)?$/.exec(next);
+  if (chan) lastChannel[chan[1]] = next;
   if (remember && next !== iid) { back.push(iid); fwd = []; }
   iid = next; history.replaceState(null, "", "#" + encodeURIComponent(iid));
   try { if (iid !== "legal") localStorage.setItem("zn-last", iid); } catch (e) { /* private mode */ }
@@ -483,9 +612,17 @@ function hookFrame() {
   d.__znHooked = true;
   d.addEventListener("click", onFrameClick, true);
   d.addEventListener("keydown", onKeys);
+  d.addEventListener("keydown", onPictureKey);
+}
+function onPictureKey(e) {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("img.meme") && lbCid(e.target)) {
+    e.preventDefault(); openLightbox(e.target);
+  }
 }
 
 function onFrameClick(e) {
+  const pic = e.target.closest ? e.target.closest("img.meme") : null;
+  if (pic && lbCid(pic)) { e.preventDefault(); openLightbox(pic); return; }
   const a = e.target.closest ? e.target.closest("a") : null;
   if (!a) return;
   const href = a.getAttribute("href") || "";
@@ -699,6 +836,7 @@ function updateDetails() {
     dv.onload = () => {
       const d = dv.contentDocument; if (!d) return;
       d.addEventListener("click", onFrameClick, true);
+      d.addEventListener("keydown", onPictureKey); markPictures(d);
       $("details-title").textContent = (d.title || "Details").replace(/^ⓘ\s*/, "");
     };
     dv.src = "/view?iid=" + encodeURIComponent(target) + "&t=" + Date.now();
@@ -1001,7 +1139,13 @@ function renderNode(node, depth) {
   } else if (node.note) {
     const n = document.createElement("span"); n.className = "note"; n.textContent = node.note; a.append(n);
   }
-  a.addEventListener("click", (e) => { e.preventDefault(); go(node.iid); });
+  // a group opens the channel you were in last there (its column still has "About this group"); on a phone a
+  // group shows its list of channels first
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    const last = lastChannel[node.iid] || node.last;
+    go(last && !isPhone() ? last : node.iid);
+  });
   row.append(a); li.append(row);
   if (kids.length) {
     const ul = document.createElement("ul"); ul.setAttribute("role", "group"); ul.hidden = !isOpen(node.iid);
@@ -1019,6 +1163,18 @@ function buildNav(items) {
   bottom.className = "bottom";
   for (const node of items) ((node.iid === "settings" || node.iid === "help") ? bottom : top).append(renderNode(node, 0));
   side.append(top, bottom);
+  const me = profiles.find((p) => p.current);
+  if (me && (local || profiles.length > 1)) {   // 👤 which profile this is — and (in the app's window) switch
+    const btn = document.createElement("button"); btn.type = "button"; btn.id = "profile"; btn.title = "Profile: " + me.name;
+    btn.innerHTML = '<span class="avatar"><b></b></span><span class="label"><span class="muted small">Profile</span><br><b></b></span>'
+      + (local ? '<span class="swap" aria-hidden="true">⇄</span>' : "");
+    btn.querySelector(".avatar b").textContent = me.name.slice(0, 1).toUpperCase();
+    btn.querySelector(".label b").textContent = me.name;
+    btn.setAttribute("aria-label", "Profile " + me.name + (local ? " — switch profile" : ""));
+    btn.disabled = !local;
+    btn.addEventListener("click", switchProfile);
+    side.append(btn);
+  }
   if (!local) {   // a browser on another device: say where this lives
     const note = document.createElement("p"); note.className = "server-note";
     note.textContent = "You're using the web interface of " + (deviceName || "your ZeroNode") + ". It's reachable only in your "
@@ -1036,6 +1192,22 @@ function buildNav(items) {
     tabs.append(a);
   }
   markNav();
+}
+
+async function switchProfile() {
+  const options = profiles.map((p) => ({value: p.id, label: (p.current ? "● " : "") + p.name,
+                                       hint: p.current ? "in use now" : "switch to it — ZeroNode restarts"}));
+  options.push({value: "__new", label: "＋ New profile…", hint: "its own identity, friends, groups and chats"});
+  options.push({value: "__manage", label: "Manage profiles", hint: "delete one, back up — Settings → You & your devices"});
+  const pick = await askForm({kind: "choice", title: "Profiles",
+    prompt: "Each profile is a separate you: its own keys, friends, groups and chats. Nothing links them.", options});
+  if (!pick) return;
+  if (pick === "__manage") return go("settings_identity");
+  if (pick === "__new") return act("/api/click", {url: "p2p://identity/new"});
+  const target = profiles.find((p) => p.id === pick);
+  if (!target || target.current) return;
+  toast("", "Switching to " + target.name + " — ZeroNode closes and opens again with it …");
+  act("/api/click", {url: "p2p://identity/switch/" + pick});
 }
 
 function markNav() {
@@ -1168,13 +1340,20 @@ function drawTraffic(s) {
 }
 
 let lastState = null;
+let noticeSeq = -1;   // messages that came later (e.g. "couldn't open that file"): shown once each
 async function pollState() {
-  try { lastState = await api("/api/state"); showState(lastState); } catch (e) { /* a moment offline */ }
+  try {
+    lastState = await api("/api/state" + (noticeSeq >= 0 ? "?since=" + noticeSeq : ""));
+    for (const n of lastState.notices || []) toast(n[0], n[1]);
+    if (typeof lastState.notice_seq === "number") noticeSeq = lastState.notice_seq;
+    showState(lastState);
+  } catch (e) { /* a moment offline */ }
 }
 
 async function pollPage() {
   if (busy || document.hidden || !$("modal").hidden) return;
   if (iid.startsWith("play:")) return;   // never reload the player under someone watching
+  if (mediaPlaying(frameDoc())) return;  // nor a voice message or video that's playing
   try {
     const p = await api("/api/page?iid=" + encodeURIComponent(iid) + "&digest=" + encodeURIComponent(digest));
     if (!p.same) {
@@ -1193,9 +1372,167 @@ async function sendMessage(extra) {
   const r = await api("/api/send", Object.assign({iid, text}, extra || {}));
   for (const l of r.logs || []) toast(l[0], l[1]);
   if (r.error) toast("err", r.error);
-  await loadPage(false);
+  await loadPage(true, true);
   fetchChats();
 }
+
+// 🎤 Voice messages: recorded right here as 16 kHz mono WAV (what the classic window records too, so everyone can
+// play them), then uploaded and sent. A window whose page can't use the microphone uses the app's own recorder.
+const VOICE_MAX = 300, VOICE_RATE = 16000;
+let rec = null;
+function voiceUi(on, label) {
+  $("voice").classList.toggle("rec", on); $("composer").classList.toggle("recording", on);
+  $("voice").textContent = on ? "⏹ " + (label || "0:00") : "🎤";
+  $("voice").setAttribute("aria-label", on ? "Stop and send the voice message" : "Record a voice message");
+  $("voice-cancel").hidden = !on;
+}
+function wavBlob(chunks, count) {
+  const buf = new ArrayBuffer(44 + count * 2), dv = new DataView(buf);
+  const str = (at, t) => { for (let i = 0; i < t.length; i++) dv.setUint8(at + i, t.charCodeAt(i)); };
+  str(0, "RIFF"); dv.setUint32(4, 36 + count * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, VOICE_RATE, true);
+  dv.setUint32(28, VOICE_RATE * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  str(36, "data"); dv.setUint32(40, count * 2, true);
+  const out = new Int16Array(buf, 44); let at = 0;
+  for (const c of chunks) { out.set(c.subarray(0, Math.min(c.length, count - at)), at); at += c.length; if (at >= count) break; }
+  return new Blob([buf], {type: "audio/wav"});
+}
+function voiceName() {
+  const d = new Date(), two = (n) => String(n).padStart(2, "0");
+  return `voice-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.wav`;
+}
+async function voiceStart() {
+  const target = iid;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext) return voiceNative(target);
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}}); }
+  catch (e) {
+    if (local) return voiceNative(target);
+    toast("err", e && e.name === "NotAllowedError" ? "🎤 The microphone is blocked — allow it for this page in the browser's settings."
+      : "🎤 No microphone found.");
+    return;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx(), source = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(4096, 1, 1);
+  const step = ctx.sampleRate / VOICE_RATE;
+  rec = {iid: target, stream, ctx, proc, chunks: [], count: 0, acc: 0, n: 0, phase: 0, started: Date.now(), timer: null};
+  proc.onaudioprocess = (ev) => {   // average down to 16 kHz as it comes in (a few MB for five minutes)
+    if (!rec || rec.ctx !== ctx) return;
+    const input = ev.inputBuffer.getChannelData(0), out = new Int16Array(Math.ceil(input.length / step) + 1);
+    let k = 0;
+    for (let i = 0; i < input.length; i++) {
+      rec.acc += input[i]; rec.n++; rec.phase += 1;
+      if (rec.phase >= step) { out[k++] = Math.max(-1, Math.min(1, rec.acc / rec.n)) * 0x7fff; rec.acc = 0; rec.n = 0; rec.phase -= step; }
+    }
+    rec.chunks.push(out.subarray(0, k)); rec.count += k;
+  };
+  source.connect(proc); proc.connect(ctx.destination);   // (the output stays silent: nothing echoes)
+  if (ctx.state === "suspended") await ctx.resume();
+  voiceUi(true);
+  rec.timer = setInterval(() => {
+    const secs = Math.floor((Date.now() - rec.started) / 1000);
+    voiceUi(true, Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0"));
+    if (secs >= VOICE_MAX) voiceStop(true);
+  }, 250);
+}
+async function voiceNative(target) {
+  if (!local) { toast("err", "🎤 Recording needs the https:// address of the web interface (browsers allow the microphone only on secure pages)."); return; }
+  const r = await api("/api/click", {iid: target, url: "p2p://voice/start/" + encodeURIComponent(target)});
+  for (const l of r.logs || []) if (l[0] === "err") { toast("err", l[1]); return; }
+  rec = {iid: target, native: true, started: Date.now(), timer: null};
+  voiceUi(true);
+  rec.timer = setInterval(() => {
+    const secs = Math.floor((Date.now() - rec.started) / 1000);
+    voiceUi(true, Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0"));
+    if (secs >= VOICE_MAX) voiceStop(true);
+  }, 250);
+}
+async function voiceStop(send) {
+  const r = rec; if (!r) return;
+  rec = null; clearInterval(r.timer); voiceUi(false);
+  if (r.native) {
+    const res = await api("/api/click", {iid: r.iid, url: "p2p://voice/" + (send ? "stop/" : "cancel/") + encodeURIComponent(r.iid)});
+    for (const l of res.logs || []) if (l[0] === "err") toast("err", l[1]);
+    if (send && r.iid === iid) { await loadPage(true, true); fetchChats(); }
+    return;
+  }
+  r.proc.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); r.ctx.close().catch(() => {});
+  if (!send) { toast("", "🎤 Recording thrown away."); return; }
+  if (r.count < VOICE_RATE / 2) { toast("err", "🎤 Too short — click 🎤, talk, then click ⏹."); return; }
+  const blob = wavBlob(r.chunks, Math.min(r.count, VOICE_MAX * VOICE_RATE));
+  const token = await uploadFile(new File([blob], voiceName(), {type: "audio/wav"}));
+  if (!token) return;
+  const res = await api("/api/send", {iid: r.iid, text: "🎤 Voice message", upload: token});
+  for (const l of res.logs || []) toast(l[0], l[1]);
+  if (res.error) toast("err", res.error);
+  if (r.iid === iid) await loadPage(true, true);
+  fetchChats();
+}
+$("voice").addEventListener("click", () => { if (rec) voiceStop(true); else voiceStart(); });
+$("voice-cancel").addEventListener("click", () => voiceStop(false));
+
+// 🎞 GIFs from KLIPY: ZeroNode searches through Tor (this window never talks to KLIPY) and hands back the previews;
+// the one you pick is downloaded through Tor and sent like any picture
+let gifTimer = null, gifPage = 1, gifQuery = "", gifSeq = 0, gifTarget = "";
+function gifNote(text, append) {
+  const grid = $("gifgrid"); if (!append) grid.innerHTML = "";
+  const p = document.createElement("p"); p.className = "muted"; p.textContent = text; grid.append(p);
+}
+function gifHead(text) { const h = document.createElement("p"); h.className = "gif-head"; h.textContent = text; $("gifgrid").append(h); }
+function gifTile(it, pick) {
+  const b = document.createElement("button"); b.type = "button"; b.className = "gifitem";
+  b.title = it.title || "GIF"; b.setAttribute("aria-label", "Send " + (it.title || "this GIF"));
+  const img = document.createElement("img"); img.src = it.img; img.alt = ""; b.append(img);
+  b.addEventListener("click", () => gifSend(pick)); $("gifgrid").append(b);
+}
+async function gifLoad(more) {
+  const seq = ++gifSeq;
+  if (!more) { gifPage = 1; gifNote(gifQuery ? "Searching …" : "Loading GIFs …"); }
+  let r;
+  try { r = await api("/api/klipy?q=" + encodeURIComponent(gifQuery) + "&page=" + gifPage); }
+  catch (e) { if (seq === gifSeq) gifNote("ZeroNode didn't answer."); return; }
+  if (seq !== gifSeq) return;
+  if (!more) $("gifgrid").innerHTML = "";
+  const local = r.local || [], items = r.items || [];
+  const favs = local.filter((g) => g.fav), mine = local.filter((g) => !g.fav);
+  if (favs.length) { gifHead("⭐ Favourites"); for (const it of favs) gifTile(it, {cid: it.cid}); }
+  if (mine.length) { gifHead("Your GIFs"); for (const it of mine) gifTile(it, {cid: it.cid}); }
+  if (items.length) { if (!more) gifHead(gifQuery ? "KLIPY" : "Trending on KLIPY"); for (const it of items) gifTile(it, {slug: it.slug}); }
+  if (r.error && !more) gifNote(r.error, true);
+  if (!more && !local.length && !items.length && !r.error)
+    gifNote(r.nokey ? (gifQuery ? "No GIFs from your chats match." : "GIFs you send or receive show up here.") : "No GIFs found.", true);
+  if (!more && r.nokey) {   // KLIPY is optional: a quiet pointer, never a requirement
+    const p = document.createElement("p"); p.className = "muted small gif-hint";
+    p.append("More GIFs? KLIPY search is optional — ");
+    const a = document.createElement("a"); a.href = "#settings_gifs"; a.textContent = "turn it on in Settings → GIFs";
+    a.addEventListener("click", (e) => { e.preventDefault(); gifShow(false); go("settings_gifs"); });
+    p.append(a, "."); $("gifgrid").append(p);
+  }
+  $("gifmore").hidden = !r.has_next;
+  $("gifs").querySelector(".gif-foot .muted").hidden = !!r.nokey;   // (the KLIPY credit only when KLIPY is used)
+  $("gifq").placeholder = r.nokey ? "Search your GIFs" : "Search KLIPY";
+}
+function gifShow(on) {
+  if (on && !$("stickerpanel").hidden) stkShow(false);
+  $("gifs").hidden = !on; $("gif").setAttribute("aria-expanded", on ? "true" : "false");
+  if (on) { gifTarget = iid; $("gifq").value = ""; gifQuery = ""; $("gifq").focus(); gifLoad(false); }
+}
+async function gifSend(pick) {
+  const target = gifTarget; gifShow(false); if (pick.slug) toast("", "🎞 Getting the GIF through Tor …");
+  const r = await api("/api/klipy/send", Object.assign({iid: target}, pick));
+  for (const l of r.logs || []) toast(l[0], l[1]);
+  if (r.error) toast("err", r.error);
+  if (target === iid) await loadPage(true, true);
+  fetchChats();
+}
+$("gif").addEventListener("click", () => gifShow($("gifs").hidden));
+$("gifs-close").addEventListener("click", () => { gifShow(false); $("gif").focus(); });
+$("gifq").addEventListener("input", () => {
+  clearTimeout(gifTimer); gifTimer = setTimeout(() => { gifQuery = $("gifq").value.trim(); gifLoad(false); }, 700);
+});
+$("gifq").addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(gifTimer); gifQuery = $("gifq").value.trim(); gifLoad(false); } });
+$("gifmore").addEventListener("click", () => { gifPage++; gifLoad(true); });
+$("gifmanage").addEventListener("click", () => { gifShow(false); go("settings_gifs"); });
 
 // 👥 Watch together: the bar above the player, and play / pause / jumps kept in step with the others
 let watchTimer = null, watchSeq = -1, watchApplying = false, watchHere = 0, watchCid = "";
@@ -1283,16 +1620,20 @@ async function sendLater() {
   const r = await api("/api/send", {iid, text, at: Number(pick)});
   for (const l of r.logs || []) toast(l[0], l[1]);
   if (r.error) { toast("err", r.error); $("msg").value = text; }
-  await loadPage(false);
+  await loadPage(true, true);
 }
 
 function onKeys(e) {
+  if (!$("lightbox").hidden) { lbKeys(e); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("address").focus(); $("address").select(); }
   else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); $("back").click(); }
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); $("fwd").click(); }
   else if (e.key === "F5") { e.preventDefault(); loadPage(true); }
   else if (e.key === "Escape" && !$("traffic").hidden) { $("traffic").hidden = true; $("meter").focus(); }
   else if (e.key === "Escape" && !$("details").hidden) { setDetails(false); }
+  else if (e.key === "Escape" && rec) { voiceStop(false); }
+  else if (e.key === "Escape" && !$("gifs").hidden) { gifShow(false); $("gif").focus(); }
+  else if (e.key === "Escape" && !$("stickerpanel").hidden) { stkShow(false); $("stickers").focus(); }
 }
 
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); sendMessage(null); });
@@ -1309,7 +1650,205 @@ $("emoji").addEventListener("click", async () => {
   box.value = box.value.slice(0, at) + pick + box.value.slice(box.selectionEnd || at);
   box.focus(); box.selectionStart = box.selectionEnd = at + pick.length;
 });
-$("stickers").addEventListener("click", () => act("/api/click", {url: "p2p://composer/stickers"}));
+// 🖼 Pictures and GIFs: click one to see it big. Zoom with the wheel (at the pointer), a pinch, + / − or a double
+// click; drag to move around; ← → for the other pictures on the page. The small preview shows at once, the big
+// version (re-encoded, GIFs still moving) replaces it when it's ready.
+const lb = {list: [], at: 0, s: 1, x: 0, y: 0, fit: 1, w: 1, h: 1, pts: new Map(), pinch: null, drag: null,
+            moved: false, tap: 0, back: null, seq: 0};
+function lbCid(img) { const m = /\/res\/img\/([0-9a-f]{64})/.exec(img.getAttribute("src") || ""); return m ? m[1] : ""; }
+function markPictures(d) {   // pictures in a page: clickable and reachable with the keyboard
+  for (const im of (d ? d.querySelectorAll("img.meme") : [])) {
+    if (!lbCid(im)) continue;
+    im.tabIndex = 0; im.setAttribute("role", "button"); im.title = "Click to zoom";
+    im.setAttribute("aria-label", "Open the picture");
+  }
+}
+function openLightbox(img) {
+  lb.list = Array.from(img.ownerDocument.querySelectorAll("img.meme")).filter((i) => lbCid(i));
+  lb.at = Math.max(0, lb.list.indexOf(img)); lb.back = img;
+  $("lightbox").hidden = false; lbShow(); $("lb-close").focus();
+}
+function closeLightbox() {
+  $("lightbox").hidden = true; lb.seq++; $("lb-img").removeAttribute("src");
+  if (lb.back && lb.back.isConnected && lb.back.focus) lb.back.focus();
+}
+function lbRect() { return $("lb-stage").getBoundingClientRect(); }
+function lbAtFit() { return lb.s <= lb.fit + 1e-4; }
+function lbComputeFit() { const r = lbRect(); lb.fit = Math.min(1, (r.width - 24) / lb.w, (r.height - 24) / lb.h) || 1; }
+function lbApply() {
+  const r = lbRect(), W = lb.w * lb.s, H = lb.h * lb.s;
+  lb.x = W <= r.width ? (r.width - W) / 2 : Math.min(0, Math.max(r.width - W, lb.x));
+  lb.y = H <= r.height ? (r.height - H) / 2 : Math.min(0, Math.max(r.height - H, lb.y));
+  $("lb-img").style.transform = `translate(${lb.x}px, ${lb.y}px) scale(${lb.s})`;
+  $("lb-zoom").textContent = Math.round(lb.s * 100) + "%";
+  $("lb-stage").classList.toggle("zoomed", !lbAtFit());
+}
+function lbFit() { lbComputeFit(); lb.s = lb.fit; lbApply(); }
+function lbZoomAt(scale, px, py) {
+  const next = Math.min(Math.max(8, lb.fit * 8), Math.max(lb.fit, scale));
+  lb.x = px - (px - lb.x) * (next / lb.s); lb.y = py - (py - lb.y) * (next / lb.s); lb.s = next; lbApply();
+}
+function lbZoomCenter(factor) { const r = lbRect(); lbZoomAt(lb.s * factor, r.width / 2, r.height / 2); }
+function lbShow() {
+  const img = lb.list[lb.at]; if (!img) { closeLightbox(); return; }
+  const seq = ++lb.seq, el = $("lb-img"), cid = lbCid(img);
+  const box = img.closest(".msg-media, .gallery-cell, .gallery-row"), cap = box && box.querySelector(".muted");
+  $("lb-caption").textContent = cap ? cap.textContent.trim() : "";
+  $("lb-prev").hidden = $("lb-next").hidden = lb.list.length < 2;
+  el.onload = () => { if (seq !== lb.seq) return; lb.w = el.naturalWidth || 1; lb.h = el.naturalHeight || 1; lbFit(); loadBig(); };
+  el.src = img.getAttribute("src");   // the preview at once …
+  function loadBig() {                // … then the big version, keeping what you're looking at
+    const big = new Image();
+    big.onload = () => {
+      if (seq !== lb.seq || $("lightbox").hidden || big.naturalWidth <= lb.w) return;
+      const ratio = lb.w / big.naturalWidth, wasFit = lbAtFit();
+      el.onload = () => {
+        if (seq !== lb.seq) return;
+        lb.w = el.naturalWidth; lb.h = el.naturalHeight; lbComputeFit();
+        if (wasFit) lbFit(); else { lb.s *= ratio; lbApply(); }
+      };
+      el.src = big.src;
+    };
+    big.src = "/res/full/" + cid;
+  }
+}
+function lbStep(delta) { if (lb.list.length > 1) { lb.at = (lb.at + delta + lb.list.length) % lb.list.length; lbShow(); } }
+function lbToggleZoom(px, py) {
+  if (lbAtFit()) lbZoomAt(Math.max(1, lb.fit * 2.5), px, py); else lbFit();
+}
+const lbStage = $("lb-stage");
+lbStage.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = lbRect(), dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+  lbZoomAt(lb.s * Math.pow(1.0018, -dy), e.clientX - r.left, e.clientY - r.top);
+}, {passive: false});
+lbStage.addEventListener("pointerdown", (e) => {
+  lbStage.setPointerCapture(e.pointerId);
+  lb.pts.set(e.pointerId, [e.clientX, e.clientY]);
+  if (lb.pts.size === 2) {
+    const [a, b] = Array.from(lb.pts.values());
+    lb.pinch = {d: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, s: lb.s}; lb.drag = null; lb.moved = true;
+  } else if (lb.pts.size === 1) {
+    lb.drag = {x: e.clientX, y: e.clientY, ox: lb.x, oy: lb.y}; lb.moved = false;
+  }
+});
+lbStage.addEventListener("pointermove", (e) => {
+  if (!lb.pts.has(e.pointerId)) return;
+  lb.pts.set(e.pointerId, [e.clientX, e.clientY]);
+  const r = lbRect();
+  if (lb.pinch && lb.pts.size === 2) {
+    const [a, b] = Array.from(lb.pts.values());
+    lbZoomAt(lb.pinch.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / lb.pinch.d, (a[0] + b[0]) / 2 - r.left, (a[1] + b[1]) / 2 - r.top);
+  } else if (lb.drag) {
+    const dx = e.clientX - lb.drag.x, dy = e.clientY - lb.drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 6) lb.moved = true;
+    if (!lbAtFit()) { lb.x = lb.drag.ox + dx; lb.y = lb.drag.oy + dy; lbApply(); lbStage.classList.add("dragging"); }
+  }
+});
+function lbPointerUp(e) {
+  if (!lb.pts.has(e.pointerId)) return;
+  lb.pts.delete(e.pointerId);
+  if (lb.pts.size < 2) lb.pinch = null;
+  if (lb.pts.size) return;
+  lbStage.classList.remove("dragging");
+  const drag = lb.drag; lb.drag = null;
+  if (!drag || e.type === "pointercancel") return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y, r = lbRect();
+  if (lb.moved) {   // a swipe on a picture that fits: the next or previous one
+    if (lbAtFit() && Math.abs(dx) > 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) lbStep(dx < 0 ? 1 : -1);
+    return;
+  }
+  const now = Date.now();
+  if (now - lb.tap < 320) { lb.tap = 0; lbToggleZoom(e.clientX - r.left, e.clientY - r.top); return; }   // double click / tap
+  lb.tap = now;
+  const ir = $("lb-img").getBoundingClientRect();   // (pointer capture: the target is always the stage — so by position)
+  const beside = e.clientX < ir.left || e.clientX > ir.right || e.clientY < ir.top || e.clientY > ir.bottom;
+  if (beside && lbAtFit()) {   // a click beside the picture closes (unless it was the first of a double click)
+    setTimeout(() => { if (lb.tap === now && !$("lightbox").hidden) closeLightbox(); }, 330);
+  }
+}
+lbStage.addEventListener("pointerup", lbPointerUp);
+lbStage.addEventListener("pointercancel", lbPointerUp);
+$("lb-prev").addEventListener("click", () => lbStep(-1));
+$("lb-next").addEventListener("click", () => lbStep(1));
+$("lb-in").addEventListener("click", () => lbZoomCenter(1.5));
+$("lb-out").addEventListener("click", () => lbZoomCenter(1 / 1.5));
+$("lb-zoom").addEventListener("click", () => {   // fit ⇄ actual size (100 %)
+  const r = lbRect();
+  if (lbAtFit() && lb.fit < 1) lbZoomAt(1, r.width / 2, r.height / 2); else lbFit();
+});
+$("lb-close").addEventListener("click", closeLightbox);
+window.addEventListener("resize", () => { if (!$("lightbox").hidden) { const fit = lbAtFit(); lbComputeFit(); if (fit) lbFit(); else lbApply(); } });
+function lbKeys(e) {   // (runs first while the viewer is open)
+  const k = e.key;
+  if (k === "Escape") closeLightbox();
+  else if (k === "ArrowLeft") lbStep(-1);
+  else if (k === "ArrowRight") lbStep(1);
+  else if (k === "+" || k === "=") lbZoomCenter(1.5);
+  else if (k === "-" || k === "_") lbZoomCenter(1 / 1.5);
+  else if (k === "0") lbFit();
+  else if (k === "Tab") {   // keep the keyboard inside the viewer
+    const tools = Array.from(document.querySelectorAll("#lb-bar button")).filter((b) => !b.hidden);
+    const at = tools.indexOf(document.activeElement);
+    tools[(at + (e.shiftKey ? -1 : 1) + tools.length) % tools.length].focus();
+  } else return;
+  e.preventDefault();
+}
+
+// 🏷 Stickers: Recent first, then your packs (in the order from Settings → Stickers); search by name; one click sends
+let stkData = null, stkPack = 0, stkTarget = "";
+function stkShow(on) {
+  if (on && !$("gifs").hidden) gifShow(false);
+  $("stickerpanel").hidden = !on; $("stickers").setAttribute("aria-expanded", on ? "true" : "false");
+  if (on) { stkTarget = iid; $("stkq").value = ""; stkLoad(); $("stkq").focus(); }
+}
+async function stkLoad() {
+  $("stkgrid").innerHTML = '<p class="muted">Loading …</p>';
+  try { stkData = await api("/api/stickers"); } catch (e) { stkData = {packs: []}; }
+  stkPack = Math.min(stkPack, Math.max(0, (stkData.packs || []).length - 1));
+  stkDraw();
+}
+function stkDraw() {
+  const packs = (stkData && stkData.packs) || [], q = $("stkq").value.trim().toLowerCase();
+  const tabs = $("stktabs"), grid = $("stkgrid"); tabs.innerHTML = ""; grid.innerHTML = "";
+  tabs.hidden = !!q || packs.length < 2;
+  packs.forEach((p, i) => {
+    const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", i === stkPack ? "true" : "false"); b.textContent = (p.recent ? "🕘 " : "") + p.name;
+    b.addEventListener("click", () => { stkPack = i; stkDraw(); }); tabs.append(b);
+  });
+  const shown = q ? packs.filter((p) => !p.recent).flatMap((p) => p.stickers.filter((s) => (s.name + " " + p.name).toLowerCase().includes(q)))
+                  : ((packs[stkPack] || {}).stickers || []);
+  for (const st of shown) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "stk"; b.title = st.name || "Sticker";
+    b.setAttribute("aria-label", "Send sticker " + (st.name || ""));
+    const img = document.createElement("img"); img.src = st.img; img.alt = ""; img.loading = "lazy"; b.append(img);
+    b.addEventListener("click", () => stkSend(st.id)); grid.append(b);
+  }
+  if (!shown.length) {
+    const p = document.createElement("p"); p.className = "muted";
+    p.textContent = q ? "No sticker is called that." : packs.length ? "This pack is empty."
+      : "No stickers yet. Add your own pictures (GIFs stay animated), or click “🏷 save as sticker” under a picture someone sent.";
+    grid.append(p);
+  }
+}
+async function stkSend(id) {
+  const target = stkTarget; stkShow(false);
+  const r = await api("/api/stickers/send", {iid: target, id});
+  for (const l of r.logs || []) toast(l[0], l[1]);
+  if (r.error) toast("err", r.error);
+  if (target === iid) await loadPage(true, true);
+  fetchChats();
+}
+$("stickers").addEventListener("click", () => stkShow($("stickerpanel").hidden));
+$("stk-close").addEventListener("click", () => { stkShow(false); $("stickers").focus(); });
+$("stkq").addEventListener("input", stkDraw);
+$("stkadd").addEventListener("click", async () => {
+  const packs = ((stkData && stkData.packs) || []).filter((p) => !p.recent), pack = packs.length ? (stkData.packs[stkPack] || {}) : {};
+  await act("/api/click", {url: "p2p://stickers/add" + (pack.name && !pack.recent ? "/" + encodeURIComponent(pack.name) : "")});
+  if (!$("stickerpanel").hidden) stkLoad();
+});
+$("stkmanage").addEventListener("click", () => { stkShow(false); go("settings_stickers"); });
 $("address").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { const text = $("address").value.trim(); if (text) { $("address").value = ""; act("/api/address", {text}); } }
 });
@@ -1385,7 +1924,7 @@ document.addEventListener("drop", async (e) => {
 
 (async () => {
   const s = await api("/api/session");
-  csrf = s.csrf; local = !!s.local; canPick = !!s.pick; deviceName = s.device || "";
+  csrf = s.csrf; local = !!s.local; canPick = !!s.pick; deviceName = s.device || ""; profiles = s.profiles || [];
   applyLook(s);
   $("power").setAttribute("aria-label", local ? "Quit ZeroNode" : "Sign out");
   $("power").title = local ? "Quit ZeroNode" : "Sign out";
@@ -1452,6 +1991,7 @@ table.kv td.k{width:32%;color:var(--muted);white-space:normal}
 .msg-body{line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .msg-file{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:6px 0;max-width:560px}
 .msg-media{margin:6px 0}.meme{border:1px solid var(--line);border-radius:10px;max-width:min(420px,100%);height:auto}
+img.meme{cursor:zoom-in}img.meme:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .gallery-cell{display:inline-block;vertical-align:top;width:230px;margin:6px 8px 10px 0}.gallery-row{margin:4px 0 8px}
 .emoji{vertical-align:middle}
 .emo{font-family:"Noto Color Emoji","Apple Color Emoji","Segoe UI Emoji","Twemoji Mozilla",sans-serif;font-size:1.15em}
@@ -1505,6 +2045,13 @@ table.bars{width:100%;margin:6px 0 0}table.bars td{border:0;padding:4px 10px 4px
 .card.sched{border-left:3px solid var(--warn);margin:10px 20px}
 video.player{display:block;width:calc(100% - 56px);max-width:1000px;max-height:70vh;margin:10px 28px;border-radius:12px;
 background:#000}audio.player{display:block;width:calc(100% - 56px);max-width:640px;margin:10px 28px}
+audio.voice{width:min(320px,70vw);height:36px;vertical-align:middle}
+.sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin:8px 28px 18px}
+.sticker-card{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 6px;border:1px solid var(--line);
+border-radius:12px;text-align:center;min-width:0}.sticker-card img.sticker{width:88px;height:88px;object-fit:contain}
+.sticker-card b{font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sticker-tools{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 8px;font-size:.95rem}
+.sticker-tools a{text-decoration:none}.sticker-pack-tools{margin-top:-4px}
 .role-dot{display:inline-block;width:10px;height:10px;border-radius:5px;margin-right:7px;vertical-align:baseline}
 .chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .chips input{min-width:220px;background:var(--sunken);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:7px 11px;font:inherit}
