@@ -2903,6 +2903,7 @@ class PeerSessionManager:
         self.registry.local_node_id = identity.node_id if identity is not None else ""
         # Called when an authenticated peer's messages keep failing to decrypt (keys out of sync).
         self.on_desync: Optional[Callable[[PeerRecord], None]] = None
+        self.on_unknown: Optional[Callable[[str, tuple[str, int]], None]] = None   # a message of a session we don't have
         # Called after every completed outgoing handshake with (dialed address, peer) — also when
         # an existing session was kept — so "do X once connected to this address" always fires.
         self.on_dialed: Optional[Callable[[str, PeerRecord], None]] = None
@@ -2952,14 +2953,16 @@ class PeerSessionManager:
         return True
 
     # -- outbound -----------------------------------------------------------
-    def initiate(self, host: str, port: int, quiet: bool = False) -> None:
-        """Send a signed ``hello`` to ``host:port`` and remember our nonce."""
+    def initiate(self, host: str, port: int, quiet: bool = False, node_id: str = "") -> None:
+        """Send a signed ``hello`` to ``host:port`` and remember our nonce. *node_id*: who it's for, when they aren't a
+        peer (yet) — nobody else can use the greeting."""
         if not CRYPTO_AVAILABLE or self.identity.ed_private is None:
             self._post_log("err", "Cannot handshake: the cryptography package is unavailable.")
             return
         address_tuple = (host, int(port))
         eph_private, eph_hex = generate_ephemeral_x25519()
-        hello = build_hello(self.identity, self.local_port, eph_hex, self._audience_for(host, int(port)))
+        hello = build_hello(self.identity, self.local_port, eph_hex,
+                            f"node:{node_id}" if node_id else self._audience_for(host, int(port)))
         address = f"{host}:{int(port)}"
         self._pending[address] = hello["nonce"]
         self._pending_at[address] = time.monotonic()
@@ -3024,6 +3027,8 @@ class PeerSessionManager:
                 "err",
                 f"Rejected '{message.get('type')}' from unauthenticated node {sender_id[:12] or '?'} ({address}).",
             )
+            if addr is not None and self.on_unknown is not None and _is_hex(sender_id, 64):
+                self.on_unknown(sender_id, addr)
             return
         window = peer.rx_window
         body = open_session(peer.rx_key, message)
@@ -19439,6 +19444,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self.session.roam_policy = self._roam_allowed
         self.session.own_onion = lambda: getattr(getattr(self, "tor", None), "onion_address", None)
         self.session.on_desync = self._on_session_desync
+        self.session.on_unknown = self._on_unknown_session
         self.session.on_dialed = lambda address, peer: (
             self.runtime.submit(self._apply_pending_friend(peer, address)) if address in self._pending_friend_addrs else
             self._send_device_link(peer, address) if address in self._pending_device_links else None)
@@ -19541,6 +19547,7 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._peer_content: dict[str, list[dict[str, Any]]] = {}
         self._announced_peers: dict[str, bytes] = {}  # node id -> session key we greeted (re-greet on new sessions)
         self._resync_at: dict[str, float] = {}
+        self._regreeted_at: dict[str, float] = {}   # connection -> when we answered a session we don't have
         self._pending_fetch: Optional[str] = getattr(args, "fetch", None)
         self._swarm_pending: dict[str, float] = {}
         self._swarm_pending_group: dict[str, Optional[str]] = {}
@@ -22793,6 +22800,12 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         elif kind == "devices":
             certs, revokes = ([c for c in value if isinstance(c, dict)][:64] if isinstance(value, list) else []
                               for value in (message.get("certs"), message.get("revokes")))
+            owner = self.friends.device_owner(nid)
+            if owner and any(r.get("owner") == nid and r.get("device") == owner for r in revokes):
+                # The device itself says it's no longer our friend's (its signature is checked): that counts at once,
+                # or what it sends next would still show as our friend's until the friend tells us too.
+                self.friends.learn_devices(owner, [], [r for r in revokes if r.get("owner") == nid])
+                self.runtime.post_to_ui(self._social_changed, owner)
             nodes = {c.get("owner") for c in certs} | {c.get("device") for c in certs} | {nid}
             for friend_id in [n for n in nodes if isinstance(n, str) and self.friends.is_friend(n) and n not in devices]:
                 if friend_id == nid or nid in linked_devices_of(friend_id, certs, revokes):
@@ -29710,6 +29723,25 @@ class ZeroNodeApp(tk.Tk if TK_AVAILABLE else object):  # type: ignore[misc]
         self._post_log("net", f"Re-establishing session keys with {peer.short_id} …")
         self.session.initiate(peer.host, int(peer.port))
 
+    def _on_unknown_session(self, node_id: str, addr: tuple[str, int]) -> None:
+        """Someone goes on with a session we no longer have (asyncio thread): their line broke, we forgot them, and
+        they came back on a new connection without noticing — everything they sent was lost for minutes. Greet them
+        over that connection: both sides get new keys, and what wasn't confirmed is sent again."""
+        key, now = address_key(addr), time.monotonic()
+        if self._tcp_transport is None or not self._tcp_transport.has_conn(addr) or not self._admit_peer(node_id) \
+                or now - self._regreeted_at.get(key, -1e9) < 60.0:
+            return
+        self._regreeted_at = {k: t for k, t in self._regreeted_at.items() if now - t < 60.0}
+        self._regreeted_at[key] = now
+
+        async def greet() -> None:
+            await asyncio.sleep(1.0)  # (they may be greeting us already: two handshakes would cross)
+            if self.peers.get(node_id) is None and self._tcp_transport is not None and self._tcp_transport.has_conn(addr):
+                self._post_log("net", f"{node_id[:12]} came back after a broken connection — renewing the session keys.")
+                self.session.initiate(addr[0], int(addr[1]), quiet=True, node_id=node_id)
+
+        self.runtime.submit(greet())
+
     def _admit_peer(self, node_id: str) -> bool:
         """Inbound cap: saved and already-connected peers always get in; strangers up to MAX_PEER_SESSIONS."""
         if any(p.node_id == node_id for p in self.peers.all()):
@@ -32628,12 +32660,21 @@ def run_live_test(args: argparse.Namespace) -> int:
     slow = 4.0 if tor else 1.0
     root = Path(tempfile.mkdtemp(prefix="zeronode-live-"))
     results: list[tuple[str, bool, str]] = []
+    at_failure: list[str] = []
     nodes: dict[str, _LiveNode] = {}
     started = time.monotonic()
 
     def step(name: str, ok: bool, detail: str = "") -> bool:
         results.append((name, ok, detail))
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""), flush=True)
+        if not ok:  # what each node saw up to now (a node's log is gone once it restarts)
+            for node in list(nodes.values()):
+                if node.proc is not None and node.proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        rows = [f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S')} [{tag}] {message[:160]}"
+                                for ts, tag, message in node.call("log")[-15:]]
+                        at_failure.append("\n".join([f"  {node.name} ({node.node_id[:12]}) when “{name[:60]}” failed:"]
+                                                    + [f"    {row}" for row in rows]))
         return ok
 
     def wait(predicate: Callable[[], Any], timeout: float) -> Any:
@@ -33381,8 +33422,9 @@ def run_live_test(args: argparse.Namespace) -> int:
         held = wait(lambda: C.call("mailbox") >= 1, 20)
         step("mailbox: A's message for offline B is left with C (C can't read it)", bool(held),
              f"C holds {C.call('mailbox')} letter(s)")
-        wait(lambda: any((m.get("attach") or {}).get("name") == "for-b.bin" and m.get("mailed")
-                         for m in A.call("messages", node_id=B.node_id)), 30)  # C confirmed holding the file letter
+        wait(lambda: {"text", "file"} <= {"file" if (m.get("attach") or {}).get("name") == "for-b.bin" else "text"
+                                          for m in A.call("messages", node_id=B.node_id) if m.get("mailed") and (
+                                              m.get("attach") or m["text"] == "sealed letter via a friend")}, 60)  # C has both
         A.stop()  # A goes offline too: only C can deliver
         B.start()
         B.call("connect", **C.addr())
@@ -33548,6 +33590,7 @@ def run_live_test(args: argparse.Namespace) -> int:
     finally:
         failed = [r for r in results if not r[1]]
         if failed:
+            print("\n" + mask_private_text("\n".join(at_failure)), flush=True)
             print("\nLast log lines of each node (for diagnosis):", flush=True)
             report = Path(tempfile.gettempdir()) / f"zeronode-live-report-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
             lines = [f"ZeroNode {__version__} live test ({'Tor' if tor else 'loopback'}) — {len(failed)} failed step(s)", ""]

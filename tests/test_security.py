@@ -377,3 +377,49 @@ def test_two_posts_in_the_same_clock_tick_both_arrive(tmp_path, monkeypatch):
     assert [p.text for p in sorted(groups.log(gid).posts("chat"), key=lambda p: p.ts)] == ["first", "second", "third"]
     monkeypatch.setattr(zn.time, "time", lambda: now - 3600)  # the clock was set back: follow it
     assert groups.make_post(me, gid, "chat", "later")["ts"] == now - 3600
+
+
+# -- a broken line: one side forgot the session, the other goes on with it ---------------------------------------------
+def test_a_forgotten_session_is_reported_and_the_greeting_is_only_for_that_node():
+    a, b, other = Node(), Node(ONION_B), Node()
+    at_a, _at_b = connect(a, b)
+    asked = []
+    b.session.on_unknown = lambda node, addr: asked.append((node, addr))
+    b.registry.remove(a.id)  # B noticed that the line broke; A didn't
+    a.session.send_to_peer(at_a, {"type": "dm", "text": "hi"})
+    b.session.handle(a.sent[-1][1], ("127.0.0.1", 50002))
+    assert asked == [(a.id, ("127.0.0.1", 50002))]
+
+    b.session.initiate("127.0.0.1", 50002, quiet=True, node_id=a.id)
+    greeting = b.sent[-1][1]
+    other.session.handle(greeting, ("127.0.0.1", 50003))  # passed on to somebody else: no use
+    assert other.registry.get(b.id) is None
+    a.session.handle(greeting, (ONION_B, 9944))
+    b.session.handle(a.sent[-1][1], ("127.0.0.1", 50002))
+    assert a.registry.get(b.id).session_key == b.registry.get(a.id).session_key
+
+
+def test_a_device_can_say_itself_that_it_is_no_longer_linked(tmp_path):
+    friends, friend, device, stranger = (zn.FriendsManager(tmp_path), *(zn.generate_identity() for _ in range(3)))
+    friends.request(friend.node_id)
+    friends.accepted(friend.node_id, "Ann")
+    certs = [zn.make_device_cert(friend, device.node_id), zn.make_device_cert(device, friend.node_id)]
+    friends.learn_devices(friend.node_id, certs)
+    assert friends.device_owner(device.node_id) == friend.node_id
+
+    class App:
+        """Just what _handle_device needs."""
+        settings = {"my_devices": {}}
+        runtime = type("R", (), {"post_to_ui": staticmethod(lambda *_a: None)})()
+        _social_changed = _post_log = staticmethod(lambda *_a: None)
+    app = App()
+    app.friends = friends
+
+    def says(node, revokes):
+        zn.ZeroNodeApp._handle_device(app, "devices", {"type": "devices", "certs": [], "revokes": revokes},
+                                      type("P", (), {"node_id": node.node_id, "short_id": node.node_id[:12]})())
+        return friends.device_owner(device.node_id)
+    revoke = zn.make_device_revoke(device, friend.node_id)
+    assert says(stranger, [revoke]) == friend.node_id  # not theirs to say
+    assert says(device, [{**revoke, "at": revoke["at"] + 5}]) == friend.node_id  # signature doesn't fit
+    assert says(device, [revoke]) == ""

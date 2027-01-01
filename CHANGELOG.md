@@ -2,6 +2,11 @@
 
 ## 8.3.1-alpha
 
+- Fix: after a connection broke, one side could go on sending into a session the other had already forgotten, so
+  messages didn't arrive for minutes although the friend looked connected. Both sides now renew their keys by
+  themselves, and unconfirmed messages are sent again.
+- Fix: a computer you unlinked stops counting as its former owner for friends at once, also when the owner's other
+  computer hasn't told them yet.
 - Fix (Windows): of two group posts made within the same 16 ms, the second was lost.
 - 8.3.0-alpha was never released (its Windows build failed the self-test); everything listed there is in this version.
 

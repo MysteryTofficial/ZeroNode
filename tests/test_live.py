@@ -18,5 +18,6 @@ def test_live_end_to_end(tmp_path):
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, env=env,
     )
     output = result.stdout + result.stderr
-    assert result.returncode == 0, output[-6000:]
-    assert "[FAIL]" not in output, output[-6000:]
+    failed = "\n".join(line for line in output.splitlines() if "[FAIL]" in line)
+    assert result.returncode == 0, f"{failed}\n\n{output[-20000:]}"
+    assert not failed, f"{failed}\n\n{output[-20000:]}"
